@@ -39,7 +39,17 @@ cbuffer PixelShaderSettings : register(b0) {
 #define CURVE_INTENSITY         0.3
 
 // Settings - Overscan
-#define OVERSCAN_PERCENTAGE     0.005
+#define OVERSCAN_PERCENTAGE     0.02
+
+// Settings - Screen padding
+// A margin of background colour INSIDE the glass, between the terminal
+// text and the glass edge (so the last row/column of text isn't kissing
+// the dark rim). This is independent of the bezel – it affects only the
+// layout of the terminal content within the glass.
+//   0.00 -> text fills the glass edge-to-edge
+//   0.04 -> comfortable padding
+//   0.10 -> chunky, very inset text
+#define SCREEN_PADDING          0.02
 
 // Settings - Bezel (plastic shell around the CRT glass)
 // Pure ambient-lit plastic. Each bezel pixel takes its colour from the
@@ -47,10 +57,10 @@ cbuffer PixelShaderSettings : register(b0) {
 // LED-strip lighting the back of a monitor). Sub-regions are sampled
 // independently; the bezel pixel uses a smooth bilinear blend of the four
 // nearest sub-region colours so transitions between regions are gradual.
-#define BEZEL_ALBEDO            float3(0.8, 0.8, 0.8)     // plastic base colour
+#define BEZEL_ALBEDO            float3(0.7, 0.7, 0.7)     // plastic base colour
 #define BEZEL_AMBIENT_BASE      float3(0.10, 0.10, 0.12)  // dim baseline so plastic isn't pitch black on a black screen
 #define BEZEL_AMBIENT_GAIN      0.8                     // how much the screen sub-regions push the plastic colour
-#define BEZEL_GRID              16                       // sub-regions per axis (4 → 4×4 = 16 cells). 1 = single average.
+#define BEZEL_GRID              8                       // sub-regions per axis (4 → 4×4 = 16 cells). 1 = single average.
 // Portion of the viewport taken up by the plastic (each side).
 //   0.00 -> glass fills the whole window, no visible bezel
 //   0.04 -> thin bezel  (4% of the viewport per side)
@@ -58,7 +68,7 @@ cbuffer PixelShaderSettings : register(b0) {
 //   0.15 -> thick, old-TV style bezel
 // Glass and plastic together always fill the entire viewport – no wasted
 // pixels outside the bezel.
-#define BEZEL_OUTER_WIDTH       0.09
+#define BEZEL_OUTER_WIDTH       0.1
 
 // Settings - Bloom
 // Single-pass bloom that emulates a classic bloom chain while avoiding the
@@ -169,26 +179,24 @@ float2 transformCurve(float2 uv) {
 #endif
 
 #if ENABLE_OVERSCAN
-// Modifies uv
-float4 overscan(float4 color, in float2 screenuv, out float2 uv)
+// OVERSCAN_PERCENTAGE is the fraction of each edge that's "scanned off the
+// tube" in a classic CRT – i.e. the outer ring of the glass that never
+// receives pixels. We return a Background-coloured, alpha==0 pixel in
+// that ring so main() can treat it as "not text" and skip straight to the
+// bezel/glass overlay code.
+//
+// Detection happens on `screenuv` (the ORIGINAL viewport coordinate, in
+// [0,1]² covering just the glass). We do NOT touch the sampling `uv`
+// here, because by the time this runs that `uv` has been through curve
+// and bezel remapping and is the real texture-sample coordinate.
+float4 overscan(float4 color, float2 screenuv)
 {
-  // Overscan Region
-  uv = screenuv;
-  uv -= 0.5;
-  uv *= 1/(1-OVERSCAN_PERCENTAGE);
-  uv += 0.5;
-
-  // The scaler was found through trial and error, but the result seems to work
-  // for all the color schemes I tried. I think that Background should be
-  // providing the same values as if the texture was sampled, but it doesn't seem
-  // to do so. On the otherhand, I can also see a need for the actual Background
-  // to be passed into the shader. Maybe this just needs more documentation.
-  // SHADERed seems to have a problem with this in the preview window, but the
-  // Pixel Inspect shows the right thing.
-  if (uv.x < 0.000 | uv.y < 0.000) { return saturate(float4(Background.rgb, 0)*0.1); }
-  if (uv.y > 1.000 | uv.y > 1.000) { return saturate(float4(Background.rgb, 0)*0.1); }
-  
-  return float4(color);
+  float2 pad = abs(screenuv - 0.5);
+  if (pad.x > 0.5 - OVERSCAN_PERCENTAGE ||
+      pad.y > 0.5 - OVERSCAN_PERCENTAGE) {
+    return float4(Background.rgb, 0);
+  }
+  return color;
 }
 #endif
 
@@ -572,6 +580,12 @@ float4 main(PSInput pin) : SV_TARGET {
   #endif
 
 //-- Shader goes here --//
+  // Remember the untransformed viewport uv, in [0,1]². Some effects
+  // (refreshLines in particular) need the original screen-space coordinate
+  // so their timing maps 1:1 to the visible glass area, independent of
+  // curve + bezel remapping which might compress uv to a sub-range.
+  float2 screenuv = uv;
+
   #if ENABLE_CURVE
   uv = transformCurve(uv);
   #endif
@@ -616,27 +630,45 @@ float4 main(PSInput pin) : SV_TARGET {
   // Temporary color to be substituted
   float4 color = float4(1,0,1,-1);
 
-  // We need to track two different uv's. The screen uv is effectively
-  // the CRT glass. We also want to track uv for when we sample from the
-  // texture.
-  float2 screenuv = uv;
   #if ENABLE_OVERSCAN
-  // Modifies uv while screenuv remains the same. If the overscan maps this
-  // pixel outside the screen, treat it as bezel too – otherwise the thin
-  // border strip inside the glass area would still run the CRT effects
-  // (scanlines, grain, tint...), which visually "leak" onto the plastic.
-  color = overscan(color, screenuv, uv);
-  #if ENABLE_BEZEL
-  if (color.a == 0) {
-    return bezel(screenuv);
+  // Paint the outer OVERSCAN_PERCENTAGE ring of the glass as pure
+  // Background (skipping text sampling). `uv` is NOT modified – the text
+  // sampling uv already reflects curve + bezel remapping.
+  color = overscan(color, screenuv);
+  #endif
+
+  // Compute the terminal-text sampling uv so the text is inset by
+  // SCREEN_PADDING on every side. Inside the padding strip we force the
+  // sampled colour to be the terminal background – but we DO NOT return
+  // early, so all CRT post-fx (grain, scanlines, bloom...) still run on
+  // the strip. Visually: the glass is the full region (with its usual
+  // CRT texture), the text just sits in the middle of it with a blank
+  // border around it.
+  //
+  // SCREEN_PADDING = 0 turns this into an identity transform.
+  float  inPadding = 0.0;
+  {
+    float2 pad = abs(uv - 0.5);
+    if (pad.x > 0.5 - SCREEN_PADDING ||
+        pad.y > 0.5 - SCREEN_PADDING) {
+      inPadding = 1.0;
+    }
+    // Remap the inner rectangle [P, 1-P]² back to the full [0,1] texture
+    // range so the whole terminal fits into the inset area.
+    uv = (uv - SCREEN_PADDING) / (1.0 - 2.0 * SCREEN_PADDING);
   }
-  #endif
-  #endif
 
   // If no options are selected, this will just display as normal.
   // This must come after we've adjusted the uv for OVERSCAN.
   if (color.a < 0) {
     color = shaderTexture.Sample(samplerState, uv);
+  }
+
+  // In the padding strip, override the sampled colour with the terminal
+  // background so no text sneaks in (the remapped uv above can go outside
+  // [0,1], where the sampler would just clamp to an edge pixel).
+  if (inPadding > 0.5) {
+    color = float4(Background.rgb, color.a);
   }
    
   #if ENABLE_BLOOM
