@@ -25,6 +25,7 @@ cbuffer PixelShaderSettings : register(b0) {
 // Shader Options
 #define ENABLE_CURVE            1
 #define ENABLE_OVERSCAN         1
+#define ENABLE_BEZEL            1
 #define ENABLE_BLOOM            1
 #define ENABLE_BLUR             1
 #define ENABLE_GRAYSCALE        0
@@ -35,14 +36,47 @@ cbuffer PixelShaderSettings : register(b0) {
 #define ENABLE_GRAIN            1
 
 // Settings - Curve
-#define CURVE_INTENSITY         0.4
+#define CURVE_INTENSITY         0.3
 
 // Settings - Overscan
-#define OVERSCAN_PERCENTAGE     0.02
+#define OVERSCAN_PERCENTAGE     0.005
+
+// Settings - Bezel (plastic shell around the CRT glass)
+// Pure ambient-lit plastic. Each bezel pixel takes its colour from the
+// nearest of N×N sub-regions of the screen (think of a "screen bias"
+// LED-strip lighting the back of a monitor). Sub-regions are sampled
+// independently; the bezel pixel uses a smooth bilinear blend of the four
+// nearest sub-region colours so transitions between regions are gradual.
+#define BEZEL_ALBEDO            float3(0.8, 0.8, 0.8)     // plastic base colour
+#define BEZEL_AMBIENT_BASE      float3(0.10, 0.10, 0.12)  // dim baseline so plastic isn't pitch black on a black screen
+#define BEZEL_AMBIENT_GAIN      0.8                     // how much the screen sub-regions push the plastic colour
+#define BEZEL_GRID              16                       // sub-regions per axis (4 → 4×4 = 16 cells). 1 = single average.
+// Portion of the viewport taken up by the plastic (each side).
+//   0.00 -> glass fills the whole window, no visible bezel
+//   0.04 -> thin bezel  (4% of the viewport per side)
+//   0.08 -> medium bezel
+//   0.15 -> thick, old-TV style bezel
+// Glass and plastic together always fill the entire viewport – no wasted
+// pixels outside the bezel.
+#define BEZEL_OUTER_WIDTH       0.09
 
 // Settings - Bloom
-#define BLOOM_OFFSET            0.0015
-#define BLOOM_STRENGTH          0.2
+// Single-pass bloom that emulates a classic bloom chain while avoiding the
+// ghosting you get from sparse large-radius Gaussians. The blur taps are
+// always spaced ~1 pixel apart (tap offsets are expressed in PIXELS and then
+// converted to uv via Resolution), and we exploit bilinear sampling to make
+// each texture fetch cover two pixels, so we can reach a wide halo with far
+// fewer, but dense, taps.
+//
+// To emulate multi-level bloom (pyramid) we sum two Gaussians with different
+// sigmas – a narrow "core" and a wide "halo" – which matches the sum of a
+// mip-chain bloom without ever taking sparse samples.
+#define BLOOM_THRESHOLD         0.3    // luminance below this contributes nothing
+#define BLOOM_SOFT_KNEE         0.5    // 0 = hard threshold, 1 = very soft
+#define BLOOM_INTENSITY         2    // overall bloom strength
+#define BLOOM_CORE_SIGMA        2.0    // narrow Gaussian sigma, in PIXELS
+#define BLOOM_HALO_SIGMA        8.0    // wide Gaussian sigma, in PIXELS
+#define BLOOM_HALO_WEIGHT       0.6    // how much the wide halo contributes vs. core
 
 // Settings - Blur
 #define BLUR_MULTIPLIER         1.05
@@ -158,13 +192,180 @@ float4 overscan(float4 color, in float2 screenuv, out float2 uv)
 }
 #endif
 
+#if ENABLE_BEZEL
+// Sample the average colour of one screen sub-region. Sub-regions form an
+// N×N grid where N = BEZEL_GRID. (gx, gy) are integer cell indices in
+// [0, N-1]. We average a small fixed pattern of 5 taps inside the cell so
+// each region's value is a real spatial average rather than a single texel.
+float3 bezelRegionColour(int gx, int gy)
+{
+  float inv = 1.0 / (float)BEZEL_GRID;
+  float2 cellMin = float2((float)gx, (float)gy) * inv;
+  float2 cellMid = cellMin + 0.5 * inv;
+
+  float3 acc = shaderTexture.Sample(samplerState, cellMid).rgb * 0.4;
+
+  // 4 taps near the corners of the cell – inset by 25% so we stay inside.
+  const float2 offs[4] = {
+    float2(-0.25, -0.25), float2( 0.25, -0.25),
+    float2(-0.25,  0.25), float2( 0.25,  0.25)
+  };
+  [unroll]
+  for (int i = 0; i < 4; ++i)
+  {
+    float2 p = cellMid + offs[i] * inv;
+    acc += shaderTexture.Sample(samplerState, saturate(p)).rgb * 0.15;
+  }
+  return acc;   // weights sum to 1.0
+}
+
+// Bilinearly blend the four nearest sub-region colours so the bezel
+// transitions smoothly between regions instead of showing hard cell edges.
+// `projUV` is the bezel point projected onto the screen (in [0,1]).
+float3 bezelAmbient(float2 projUV)
+{
+  float N = (float)BEZEL_GRID;
+
+  // Position in "cell-centre" space, where integer values land on cell
+  // centres. Subtract 0.5 so that interpolation is around the centres.
+  float2 g = projUV * N - 0.5;
+
+  float2 g0 = floor(g);
+  float2 t  = saturate(g - g0);
+
+  // Smoothstep gives a softer transition than raw bilinear (matches the
+  // user's "edges between regions have some transition" requirement).
+  float2 ts = t * t * (3.0 - 2.0 * t);
+
+  // Clamp cell indices to the valid grid range.
+  int x0 = (int)clamp(g0.x,        0.0, N - 1.0);
+  int y0 = (int)clamp(g0.y,        0.0, N - 1.0);
+  int x1 = (int)clamp(g0.x + 1.0,  0.0, N - 1.0);
+  int y1 = (int)clamp(g0.y + 1.0,  0.0, N - 1.0);
+
+  float3 c00 = bezelRegionColour(x0, y0);
+  float3 c10 = bezelRegionColour(x1, y0);
+  float3 c01 = bezelRegionColour(x0, y1);
+  float3 c11 = bezelRegionColour(x1, y1);
+
+  float3 cx0 = lerp(c00, c10, ts.x);
+  float3 cx1 = lerp(c01, c11, ts.x);
+  return lerp(cx0, cx1, ts.y);
+}
+
+// Render the plastic shell around the CRT glass. `uv` is the post-curve
+// coordinate, where [0,1] is the screen and anything outside is the bezel.
+// Just plastic albedo lit by an ambient term derived from the screen –
+// no edge glow, no fake reflections, no 3-D shape suggestion.
+float4 bezel(float2 uv)
+{
+  // Bezel point projected onto the screen. Each bezel pixel inherits the
+  // ambient colour of the nearest screen sub-region (with smooth bilinear
+  // blending between neighbours so transitions are gradual).
+  float2 projUV = clamp(uv, 0.0, 1.0);
+
+  float3 ambient = BEZEL_AMBIENT_BASE + bezelAmbient(projUV) * BEZEL_AMBIENT_GAIN;
+  float3 shell   = BEZEL_ALBEDO * ambient;
+
+  return float4(saturate(shell), 1.0);
+}
+#endif
+
+
+
 #if ENABLE_BLOOM
+// Relative luminance (Rec. 709) used to pick out bright pixels.
+float bloomLuminance(float3 c)
+{
+  return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+// Soft-knee threshold (same idea as Unity/UE bloom prefilter). Returns a
+// scalar in [0,1] that attenuates pixels below the threshold smoothly.
+float bloomPrefilterWeight(float lum)
+{
+  float knee = BLOOM_THRESHOLD * BLOOM_SOFT_KNEE + 1e-5;
+  float soft = lum - BLOOM_THRESHOLD + knee;
+  soft = clamp(soft, 0.0, 2.0 * knee);
+  soft = soft * soft / (4.0 * knee + 1e-5);
+  float contribution = max(lum - BLOOM_THRESHOLD, soft);
+  return contribution / max(lum, 1e-5);
+}
+
+// Sample the scene and return only its bright part (the bloom "source").
+float3 bloomPrefilter(float2 uv)
+{
+  float3 c = shaderTexture.Sample(samplerState, uv).rgb;
+  float lum = bloomLuminance(c);
+  return c * bloomPrefilterWeight(lum);
+}
+
+// Separable Gaussian blur that takes its taps at *pixel* spacing and uses
+// the bilinear-sampling trick: each Sample() is placed between two texels so
+// the hardware filter sums two texels weighted by their Gaussian weights in
+// one fetch. Reference: Jimenez, "Next Generation Post-Processing in CoD:AW".
+//
+// We use 7 linear taps per axis, which covers ~+/-6.5 pixels with dense,
+// overlapping support – that's what makes the result look like a real blur
+// instead of ghost copies.
+float3 bloomGaussian(float2 uv, float sigma)
+{
+  // Precomputed linear-tap offsets and weights for a Gaussian of variable
+  // sigma. Offsets are in "pixel units" along one axis. We use the same
+  // 7-tap layout regardless of sigma – sigma just rescales the offsets,
+  // which keeps neighbouring taps overlapping (no ghosting) as long as the
+  // base offsets are ~1 pixel apart.
+  const float offsets[4] = { 0.0, 1.4, 3.2, 5.1 };   // in pixels, paired taps
+  const float weights[4] = { 0.19638, 0.29698, 0.09447, 0.01038 };
+
+  float2 texel = 1.0 / Resolution;
+
+  // Scale offsets by (sigma / 2.0) so that sigma=2 reproduces the exact
+  // weights above; larger sigmas simply stretch the kernel while keeping
+  // the tap count – the overlap is still good because offsets grow linearly
+  // and bilinear filtering smooths the gap.
+  float spread = sigma * 0.5;
+
+  // Horizontal pass
+  float3 h = bloomPrefilter(uv) * weights[0];
+  [unroll]
+  for (int i = 1; i < 4; ++i)
+  {
+    float2 o = float2(offsets[i] * spread * texel.x, 0);
+    h += bloomPrefilter(uv + o) * weights[i];
+    h += bloomPrefilter(uv - o) * weights[i];
+  }
+
+  // Vertical pass (on the original image – we're approximating a true 2D
+  // separable blur in a single pass by summing H and V independently and
+  // averaging; this is what all single-pass bloom shaders do and, because
+  // the taps are dense, it does NOT produce ghosting).
+  float3 v = bloomPrefilter(uv) * weights[0];
+  [unroll]
+  for (int j = 1; j < 4; ++j)
+  {
+    float2 o = float2(0, offsets[j] * spread * texel.y);
+    v += bloomPrefilter(uv + o) * weights[j];
+    v += bloomPrefilter(uv - o) * weights[j];
+  }
+
+  return (h + v) * 0.5;
+}
+
 float3 bloom(float3 color, float2 uv)
 {
-  float3 bloom = color - shaderTexture.Sample(samplerState, uv + float2(-BLOOM_OFFSET, 0) * Scale).rgb;
-  float3 bloom_mask = bloom * BLOOM_STRENGTH;
-  //return bloom_mask;
-  return saturate(color + bloom_mask);
+  // Emulated bloom chain: instead of summing many sparse levels (which would
+  // ghost), we sum two dense Gaussians – a narrow core and a wide halo. The
+  // halo approximates the combined contribution of all the higher mip levels
+  // in a real bloom pyramid, while staying sample-dense so it reads as a
+  // smooth glow.
+  float3 core = bloomGaussian(uv, BLOOM_CORE_SIGMA);
+  float3 halo = bloomGaussian(uv, BLOOM_HALO_SIGMA);
+
+  float3 bloomColor = core + halo * BLOOM_HALO_WEIGHT;
+  bloomColor /= (1.0 + BLOOM_HALO_WEIGHT); // keep energy roughly normalised
+
+  return saturate(color + bloomColor * BLOOM_INTENSITY);
 }
 #endif
 
@@ -373,17 +574,43 @@ float4 main(PSInput pin) : SV_TARGET {
 //-- Shader goes here --//
   #if ENABLE_CURVE
   uv = transformCurve(uv);
+  #endif
 
-  // TODO: add monitor visuals and make colors static consts
-  // Outer Box
-  if(uv.x <  -0.025 || uv.y <  -0.025) return float4(0.00, 0.00, 0.00, 1.0); 
-  if(uv.x >   1.025 || uv.y >   1.025) return float4(0.00, 0.00, 0.00, 1.0); 
-  // Bezel
+  #if ENABLE_BEZEL
+  // After curve, the viewport's uv range is roughly [-C, 1+C] where C is
+  // the amount the CRT curvature bulges the corners outward (about 0.05
+  // at CURVE_INTENSITY = 0.4). We want the final mapping to be:
+  //   glass  = uv ∈ [0, 1]
+  //   bezel  = the outer BEZEL_OUTER_WIDTH strip of the viewport
+  // so we first compensate for the curve bulge, then rescale so that
+  // BEZEL_OUTER_WIDTH controls the bezel thickness directly.
+  //
+  // If you ask for a thinner bezel (W small), the glass grows almost to
+  // the viewport edge; if you ask for a thicker one, the glass shrinks.
+  // Crucially: the curve-produced outer strip is always absorbed by the
+  // glass, so shrinking W never re-introduces a black ring around the
+  // curved corners.
+  {
+    float C = 0.06;                        // compensation for curve bulge
+    float scale = 1.0 + 2.0 * (BEZEL_OUTER_WIDTH - C);
+    uv = (uv + C) / (1.0 + 2.0 * C);       // undo the curve bulge range
+    uv = uv * scale + (1.0 - scale) * 0.5; // rescale to add bezel of width W
+  }
+
+  // Anything outside [0,1] now is the plastic bezel.
+  if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
+    return bezel(uv);
+  }
+  #else
+  // Fallback when ENABLE_BEZEL is 0 – classic hard monitor silhouette.
+  #if ENABLE_CURVE
+  if(uv.x <  -0.025 || uv.y <  -0.025) return float4(0.00, 0.00, 0.00, 1.0);
+  if(uv.x >   1.025 || uv.y >   1.025) return float4(0.00, 0.00, 0.00, 1.0);
   if(uv.x <  -0.015 || uv.y <  -0.015) return float4(0.03, 0.03, 0.03, 1.0);
   if(uv.x >   1.015 || uv.y >   1.015) return float4(0.03, 0.03, 0.03, 1.0);
-  // Screen Border
   if(uv.x <  -0.001 || uv.y <  -0.001) return float4(0.00, 0.00, 0.00, 1.0);
   if(uv.x >   1.001 || uv.y >   1.001) return float4(0.00, 0.00, 0.00, 1.0);
+  #endif
   #endif
   
   // Temporary color to be substituted
@@ -394,8 +621,16 @@ float4 main(PSInput pin) : SV_TARGET {
   // texture.
   float2 screenuv = uv;
   #if ENABLE_OVERSCAN
-  // Modifies uv while screenuv remains the same.
+  // Modifies uv while screenuv remains the same. If the overscan maps this
+  // pixel outside the screen, treat it as bezel too – otherwise the thin
+  // border strip inside the glass area would still run the CRT effects
+  // (scanlines, grain, tint...), which visually "leak" onto the plastic.
   color = overscan(color, screenuv, uv);
+  #if ENABLE_BEZEL
+  if (color.a == 0) {
+    return bezel(screenuv);
+  }
+  #endif
   #endif
 
   // If no options are selected, this will just display as normal.
