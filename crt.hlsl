@@ -27,22 +27,22 @@ cbuffer PixelShaderSettings : register(b0) {
 #define ENABLE_OVERSCAN         1
 #define ENABLE_BLOOM            1
 #define ENABLE_BLUR             1
-#define ENABLE_GRAYSCALE        1
+#define ENABLE_GRAYSCALE        0
 #define ENABLE_BLACKLEVEL       1
 #define ENABLE_REFRESHLINE      1
 #define ENABLE_SCANLINES        1
-#define ENABLE_TINT             1
+#define ENABLE_TINT             0
 #define ENABLE_GRAIN            1
 
 // Settings - Curve
-#define CURVE_INTENSITY         1
+#define CURVE_INTENSITY         0.4
 
 // Settings - Overscan
 #define OVERSCAN_PERCENTAGE     0.02
 
 // Settings - Bloom
 #define BLOOM_OFFSET            0.0015
-#define BLOOM_STRENGTH          0.8
+#define BLOOM_STRENGTH          0.2
 
 // Settings - Blur
 #define BLUR_MULTIPLIER         1.05
@@ -73,7 +73,7 @@ cbuffer PixelShaderSettings : register(b0) {
 #define TINT_COOL               float3(0.8, 0.9, 1.0)
 
 // Settings - Gain
-#define GRAIN_INTENSITY         0.02
+#define GRAIN_INTENSITY         0.06
 
 // If you have Bloom enabled, it doesn't play well
 // with the way Gleam and Luma calculate grayscale
@@ -279,7 +279,7 @@ float3 refreshLines(float3 color, float2 uv)
 
 #if ENABLE_SCANLINES
 // retro.hlsl
-#define SCANLINE_FACTOR 0.3
+#define SCANLINE_FACTOR 0.2
 #define SCALED_SCANLINE_PERIOD Scale
 
 float squareWave(float y)
