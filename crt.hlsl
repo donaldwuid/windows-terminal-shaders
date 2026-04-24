@@ -39,7 +39,7 @@ cbuffer PixelShaderSettings : register(b0) {
 #define CURVE_INTENSITY         0.3
 
 // Settings - Overscan
-#define OVERSCAN_PERCENTAGE     0.02
+#define OVERSCAN_PERCENTAGE     0.005
 
 // Settings - Screen padding
 // A margin of background colour INSIDE the glass, between the terminal
@@ -49,7 +49,7 @@ cbuffer PixelShaderSettings : register(b0) {
 //   0.00 -> text fills the glass edge-to-edge
 //   0.04 -> comfortable padding
 //   0.10 -> chunky, very inset text
-#define SCREEN_PADDING          0.02
+#define SCREEN_PADDING          0.005
 
 // Settings - Bezel (plastic shell around the CRT glass)
 // Pure ambient-lit plastic. Each bezel pixel takes its colour from the
@@ -83,7 +83,7 @@ cbuffer PixelShaderSettings : register(b0) {
 // mip-chain bloom without ever taking sparse samples.
 #define BLOOM_THRESHOLD         0.3    // luminance below this contributes nothing
 #define BLOOM_SOFT_KNEE         0.5    // 0 = hard threshold, 1 = very soft
-#define BLOOM_INTENSITY         2    // overall bloom strength
+#define BLOOM_INTENSITY         2.5    // overall bloom strength
 #define BLOOM_CORE_SIGMA        2.0    // narrow Gaussian sigma, in PIXELS
 #define BLOOM_HALO_SIGMA        8.0    // wide Gaussian sigma, in PIXELS
 #define BLOOM_HALO_WEIGHT       0.6    // how much the wide halo contributes vs. core
