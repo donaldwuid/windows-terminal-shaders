@@ -29,11 +29,12 @@ cbuffer PixelShaderSettings : register(b0) {
 #define ENABLE_BLOOM            1
 #define ENABLE_BLUR             1
 #define ENABLE_GRAYSCALE        0
-#define ENABLE_BLACKLEVEL       1
+#define ENABLE_BLACKLEVEL       0
 #define ENABLE_REFRESHLINE      1
 #define ENABLE_SCANLINES        1
 #define ENABLE_TINT             0
 #define ENABLE_GRAIN            1
+#define ENABLE_VIGNETTE         1
 
 // Settings - Curve
 #define CURVE_INTENSITY         0.3
@@ -49,7 +50,7 @@ cbuffer PixelShaderSettings : register(b0) {
 //   0.00 -> text fills the glass edge-to-edge
 //   0.04 -> comfortable padding
 //   0.10 -> chunky, very inset text
-#define SCREEN_PADDING          0.005
+#define SCREEN_PADDING          0.01
 
 // Settings - Bezel (plastic shell around the CRT glass)
 // Pure ambient-lit plastic. Each bezel pixel takes its colour from the
@@ -83,7 +84,7 @@ cbuffer PixelShaderSettings : register(b0) {
 // mip-chain bloom without ever taking sparse samples.
 #define BLOOM_THRESHOLD         0.3    // luminance below this contributes nothing
 #define BLOOM_SOFT_KNEE         0.5    // 0 = hard threshold, 1 = very soft
-#define BLOOM_INTENSITY         2.5    // overall bloom strength
+#define BLOOM_INTENSITY         2.0    // overall bloom strength
 #define BLOOM_CORE_SIGMA        2.0    // narrow Gaussian sigma, in PIXELS
 #define BLOOM_HALO_SIGMA        8.0    // wide Gaussian sigma, in PIXELS
 #define BLOOM_HALO_WEIGHT       0.6    // how much the wide halo contributes vs. core
@@ -115,6 +116,7 @@ cbuffer PixelShaderSettings : register(b0) {
 #define TINT_GREEN_3            float3(0.0, 1.0, 0.4)
 #define TINT_WARM               float3(1.0, 0.9, 0.8)
 #define TINT_COOL               float3(0.8, 0.9, 1.0)
+
 
 // Settings - Gain
 #define GRAIN_INTENSITY         0.06
@@ -488,7 +490,7 @@ float3 refreshLines(float3 color, float2 uv)
 
 #if ENABLE_SCANLINES
 // retro.hlsl
-#define SCANLINE_FACTOR 0.2
+#define SCANLINE_FACTOR 0.5
 #define SCALED_SCANLINE_PERIOD Scale
 
 float squareWave(float y)
@@ -553,6 +555,97 @@ float3 grain(float3 color, float2 uv)
   
   float grain = q * (a2 + (a1 * r2 + a0) / (r2 * r2 + b1 * r2 + b0));
   color.rgb += GRAIN_INTENSITY * grain;
+
+  return saturate(color);
+}
+#endif
+
+#if ENABLE_VIGNETTE
+// Settings - Vignette
+// The vignette is driven by an ELLIPTIC distance from the screen centre.
+// Equal-darkness contours are concentric ellipses centred on the screen,
+// which means the boundary between "bright middle" and "dark corner" is
+// an arc that, seen from the screen centre, bulges OUTWARD (convex) –
+// equivalently, seen from a corner, the arc curves AWAY from that corner.
+//
+// The bright region in the middle is itself an ellipse (almost filling
+// the screen), and each of the four corners is a small triangle whose
+// hypotenuse is an elliptic arc bowed AWAY from the corner, i.e. the
+// arc's "belly" points toward the centre and its "back" points at the
+// corner.
+//
+// We use the normalised elliptic distance
+//    e = (2 * (uv - 0.5))^2 summed  =  (x/0.5)^2 + (y/0.5)^2
+// so that:
+//   - screen centre          -> e = 0
+//   - edge midpoints (±0.5,0),(0,±0.5) -> e = 1
+//   - four corners (±0.5,±0.5)         -> e = 2
+// Picking VIGNETTE_START >= 1 keeps all edge midpoints fully bright and
+// only the corner regions (where e > 1) darken.
+//
+//   VIGNETTE_START     elliptic-distance at which darkening begins. 1.0
+//                      means "starts right at the edge midpoints"; raise
+//                      it (e.g. 1.3) to keep more of the screen bright.
+//                      Must satisfy START <= END and END <= 2.0.
+//   VIGNETTE_END       elliptic-distance at which full darkness is
+//                      reached. Corners are at e = 2.0; values just
+//                      below 2.0 leave a tiny bright tip at the corner,
+//                      2.0 makes the exact corner fully dark.
+//   VIGNETTE_INTENSITY 0 = no darkening, 1 = corners go fully black.
+//   VIGNETTE_CURVE     shapes the non-linear falloff along the gradient.
+//                      The normalised progression  t = (e-START)/(END-START)
+//                      is raised to this power before being used:
+//                        1.0 -> plain smoothstep (baseline)
+//                        >1  -> slow start, sudden plunge near the corner
+//                               (most of the gradient stays nearly bright,
+//                                darkness is concentrated at the corner)
+//                        <1  -> fast start, gentle tail (darkens quickly
+//                               away from the ellipse and then holds).
+//                      Typical useful range: 0.4 .. 4.0.
+#define VIGNETTE_START          0.5
+#define VIGNETTE_END            1.9
+#define VIGNETTE_INTENSITY      0.3
+#define VIGNETTE_CURVE          6
+
+// Returns the vignette'd colour (rgb) AND an updated alpha (a). Alpha is
+// driven toward 1 by the same "vignette strength" that darkens the rgb –
+// so pixels that the vignette leaves untouched keep their original alpha,
+// while the darkened corners become fully opaque. This prevents the
+// window compositor from blending the dark vignette with whatever is
+// behind the terminal (which would otherwise wash the corners out).
+float4 vignette(float4 color, float2 uv)
+{
+  // Centre-relative coords in [-0.5, 0.5]^2.
+  float2 p = uv - 0.5;
+
+  // Normalised elliptic distance squared:
+  //   edge midpoints -> 1,  corners -> 2,  centre -> 0.
+  float e = dot(p, p) * 4.0;
+
+  // Darken pixels whose elliptic distance exceeds START, with a smooth
+  // ramp to full darkness at END. Because equi-e contours are ELLIPSES
+  // centred on the screen, the darkening boundary curves OUTWARD as seen
+  // from the centre – i.e. the arcs cut out of each corner bow AWAY from
+  // the corner (their bellies face the centre).
+  // Normalised progression through the transition band, in [0,1]. Linear
+  // in e – this is where smoothstep's built-in cubic lives.
+  float t = smoothstep(VIGNETTE_START, VIGNETTE_END, e);
+
+  // Apply a non-linear reshape on top of smoothstep so the falloff isn't
+  // visually uniform. Raising to a power > 1 keeps t small for longer and
+  // then slams it toward 1 near the corner; < 1 does the opposite. We
+  // clamp to [0,1] first for safety (pow() on negatives would NaN).
+  t = pow(saturate(t), VIGNETTE_CURVE);
+
+  // `strength` in [0,1] is the amount this pixel is affected by the
+  // vignette – 0 in the bright elliptic interior, 1 at a fully blackened
+  // corner.
+  float strength = t * VIGNETTE_INTENSITY;
+  float factor   = 1.0 - strength;
+
+  color.rgb *= factor;
+  // Push alpha toward 1 in step with how strongly the pixel is vignetted.
+  color.a = lerp(color.a, 1.0, strength);
 
   return saturate(color);
 }
@@ -630,6 +723,12 @@ float4 main(PSInput pin) : SV_TARGET {
   // Temporary color to be substituted
   float4 color = float4(1,0,1,-1);
 
+  // Glass-space uv – in [0,1] across the CRT glass surface, BEFORE the
+  // SCREEN_PADDING remap below rescales `uv` for text sampling. Used by
+  // effects (like vignette) that want to darken the physical glass edges
+  // rather than the terminal text frame.
+  float2 glassuv = uv;
+
   #if ENABLE_OVERSCAN
   // Paint the outer OVERSCAN_PERCENTAGE ring of the glass as pure
   // Background (skipping text sampling). `uv` is NOT modified – the text
@@ -688,7 +787,7 @@ float4 main(PSInput pin) : SV_TARGET {
   #endif
   
   #if ENABLE_REFRESHLINE
-  color.rgb = refreshLines(color.rgb, screenuv);
+  color.rgb = refreshLines(color.rgb, uv);
   #endif
   
   #if ENABLE_SCANLINES
@@ -700,7 +799,19 @@ float4 main(PSInput pin) : SV_TARGET {
   #endif
   
   #if ENABLE_GRAIN
-  color.rgb = grain(color.rgb, screenuv);
+  color.rgb = grain(color.rgb, uv);
+  #endif
+  
+  #if ENABLE_VIGNETTE
+  // Use glass-space uv (in [0,1] over the glass BEFORE the SCREEN_PADDING
+  // remap) so that the vignette darkens the actual glass edges. The
+  // current `uv` has been rescaled for text sampling and may fall outside
+  // [0,1] inside the padding strip – feeding that to the vignette formula
+  // would make almost every pixel look "near the corner" and darken the
+  // whole screen. `screenuv` isn't right either: it covers the full
+  // viewport including the plastic bezel area, so it would barely touch
+  // the glass rim. `glassuv` is the correct [0,1] glass coordinate.
+  color = vignette(color, glassuv);
   #endif
   
   return color;
