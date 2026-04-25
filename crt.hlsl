@@ -29,15 +29,17 @@ cbuffer PixelShaderSettings : register(b0) {
 #define ENABLE_BLOOM            1
 #define ENABLE_BLUR             1
 #define ENABLE_GRAYSCALE        0
-#define ENABLE_BLACKLEVEL       0
+#define ENABLE_BLACKLEVEL       1
 #define ENABLE_REFRESHLINE      1
 #define ENABLE_SCANLINES        1
 #define ENABLE_TINT             0
 #define ENABLE_GRAIN            1
 #define ENABLE_VIGNETTE         1
+#define ENABLE_BRIGHTNESS       1
+#define ENABLE_TONEMAP          1
 
 // Settings - Curve
-#define CURVE_INTENSITY         0.3
+#define CURVE_INTENSITY         0.4
 
 // Settings - Overscan
 #define OVERSCAN_PERCENTAGE     0.005
@@ -50,7 +52,7 @@ cbuffer PixelShaderSettings : register(b0) {
 //   0.00 -> text fills the glass edge-to-edge
 //   0.04 -> comfortable padding
 //   0.10 -> chunky, very inset text
-#define SCREEN_PADDING          0.01
+#define SCREEN_PADDING          0.02
 
 // Settings - Bezel (plastic shell around the CRT glass)
 // Pure ambient-lit plastic. Each bezel pixel takes its colour from the
@@ -69,7 +71,7 @@ cbuffer PixelShaderSettings : register(b0) {
 //   0.15 -> thick, old-TV style bezel
 // Glass and plastic together always fill the entire viewport – no wasted
 // pixels outside the bezel.
-#define BEZEL_OUTER_WIDTH       0.1
+#define BEZEL_OUTER_WIDTH       0.09  
 
 // Settings - Bloom
 // Single-pass bloom that emulates a classic bloom chain while avoiding the
@@ -375,7 +377,9 @@ float3 bloom(float3 color, float2 uv)
   float3 bloomColor = core + halo * BLOOM_HALO_WEIGHT;
   bloomColor /= (1.0 + BLOOM_HALO_WEIGHT); // keep energy roughly normalised
 
-  return saturate(color + bloomColor * BLOOM_INTENSITY);
+  // No saturate here: let the extra energy flow downstream. The final
+  // tonemap stage is responsible for mapping everything back into [0,1].
+  return color + bloomColor * BLOOM_INTENSITY;
 }
 #endif
 
@@ -386,10 +390,12 @@ float3 blurH(float3 c, float2 uv)
 {
   float3 screen =
     shaderTexture.Sample(samplerState, uv).rgb * 0.102;
+  [unroll]
   for (int i = 1; i < 9; i++) screen +=
     shaderTexture.Sample(samplerState, uv + float2( i * BLUR_OFFSET, 0)).rgb * blurWeights[i];
-  for (int i = 1; i < 9; i++) screen +=
-    shaderTexture.Sample(samplerState, uv + float2(-i * BLUR_OFFSET, 0)).rgb * blurWeights[i];
+  [unroll]
+  for (int j = 1; j < 9; j++) screen +=
+    shaderTexture.Sample(samplerState, uv + float2(-j * BLUR_OFFSET, 0)).rgb * blurWeights[j];
   return screen * BLUR_MULTIPLIER;
 }
 
@@ -397,10 +403,12 @@ float3 blurV(float3 c, float2 uv)
 {
   float3 screen =
     shaderTexture.Sample(samplerState, uv).rgb * 0.102;
+  [unroll]
   for (int i = 1; i < 9; i++) screen +=
     shaderTexture.Sample(samplerState, uv + float2(0,  i * BLUR_OFFSET)).rgb * blurWeights[i];
-  for (int i = 1; i < 9; i++) screen +=
-    shaderTexture.Sample(samplerState, uv + float2(0, -i * BLUR_OFFSET)).rgb * blurWeights[i];
+  [unroll]
+  for (int j = 1; j < 9; j++) screen +=
+    shaderTexture.Sample(samplerState, uv + float2(0, -j * BLUR_OFFSET)).rgb * blurWeights[j];
   return screen * BLUR_MULTIPLIER;
 }
 
@@ -409,7 +417,8 @@ float3 blur(float3 color, float2 uv)
   float3 blur = (blurH(color, uv) + blurV(color, uv)) / 2 - color;
   float3 blur_mask = blur * BLUR_STRENGTH;
   //return blur_mask;
-  return saturate(color + blur_mask);
+  // No saturate: tonemap at the end is the single clamp point.
+  return color + blur_mask;
 }
 #endif
 
@@ -452,14 +461,18 @@ float3 rgb2luma(float3 c)
 
 float3 grayscale(float3 color)
 {
+  // No saturate: the grayscale conversions themselves don't introduce
+  // out-of-range values (they're weighted averages / gamma-space averages
+  // of the input), so any >1 energy coming in from bloom etc. is preserved
+  // and handed to the final tonemap.
   #if GRAYSCALE_INTENSITY
-  color.rgb = saturate(rgb2intensity(color.rgb));
+  color.rgb = rgb2intensity(color.rgb);
   #elif GRAYSCALE_GLEAM
-  color.rgb = saturate(rgb2gleam(color.rgb));
+  color.rgb = rgb2gleam(color.rgb);
   #elif GRAYSCALE_LUMINANCE
-  color.rgb = saturate(rgb2luminance(color.rgb));
+  color.rgb = rgb2luminance(color.rgb);
   #elif GRAYSCALE_LUMA
-  color.rgb = saturate(rgb2luma(color.rgb));
+  color.rgb = rgb2luma(color.rgb);
   #else // Error, strategy not defined
   color.rgb = float3(1.0, 0.0, 1.0) - color.rgb;
   #endif
@@ -469,12 +482,16 @@ float3 grayscale(float3 color)
 #endif
 
 #if ENABLE_BLACKLEVEL
+// Raise each channel to at least BLACKLEVEL_FLOOR so the "black" of the
+// tube glows with the phosphor's ambient hue instead of being pitch dark.
+// Equivalent to the old  `saturate(c - F) + F`  formulation for c in
+// [0,1], but written as a per-channel max so values >1 coming in from
+// bloom/brightness are preserved untouched (only the legal range gains a
+// floor). The final tonemap is the single global clamp point.
 float3 blacklevel(float3 color)
 {
-	color.rgb -= BLACKLEVEL_FLOOR;
-	color.rgb = saturate(color.rgb);
-	color.rgb += BLACKLEVEL_FLOOR;
-	return saturate(color);
+	color.rgb = max(color.rgb, BLACKLEVEL_FLOOR);
+	return color;
 }
 #endif
 
@@ -484,7 +501,10 @@ float3 refreshLines(float3 color, float2 uv)
   float timeOver = fmod(Time / 5, 1.5) - 0.5;
   float refreshLineColorTint = timeOver - uv.y;
   if(uv.y > timeOver && uv.y - 0.03 < timeOver ) color.rgb += (refreshLineColorTint * 2.0);
-  return saturate(color);
+  // No saturate: the additive bright band is allowed to exceed 1 and will
+  // be compressed by the final tonemap. Nearby pixels thus get a true
+  // over-bright scanline rather than a flat clipped ridge.
+  return color;
 }
 #endif
 
@@ -504,13 +524,16 @@ float3 scanlines(float3 color, float2 pos)
 
   // TODO:GH#3929 make this configurable.
   // Remove the && false to draw scanlines everywhere.
+  // No saturate: values >1 coming in from bloom/brightness stay >1 after
+  // the multiplicative darkening (bright bands remain bright even on dark
+  // rows), and the tonemap handles the final compression.
   if (length(color.rgb) < 0.2 && false)
   {
-    return saturate(color + wave * 0.1);
+    return color + wave * 0.1;
   }
   else
   {
-    return saturate(color * wave);
+    return color * wave;
   }
 }
 // end - retro.hlsl
@@ -520,7 +543,10 @@ float3 scanlines(float3 color, float2 pos)
 float3 tint(float3 color)
 {
 	color.rgb *= TINT_COLOR;
-	return saturate(color);
+	// No saturate: tint is a pure per-channel multiply, so >1 energy from
+	// bloom stays >1 on the channels the phosphor keeps, and is zeroed on
+	// the channels it filters out. Tonemap will compress as needed.
+	return color;
 }
 #endif
 
@@ -556,7 +582,9 @@ float3 grain(float3 color, float2 uv)
   float grain = q * (a2 + (a1 * r2 + a0) / (r2 * r2 + b1 * r2 + b0));
   color.rgb += GRAIN_INTENSITY * grain;
 
-  return saturate(color);
+  // No saturate: grain's small additive noise can legitimately nudge a
+  // bright pixel above 1. The final tonemap gently rolls it back.
+  return color;
 }
 #endif
 
@@ -604,8 +632,8 @@ float3 grain(float3 color, float2 uv)
 //                      Typical useful range: 0.4 .. 4.0.
 #define VIGNETTE_START          0.5
 #define VIGNETTE_END            1.9
-#define VIGNETTE_INTENSITY      0.3
-#define VIGNETTE_CURVE          6
+#define VIGNETTE_INTENSITY      0.4
+#define VIGNETTE_CURVE          8
 
 // Returns the vignette'd colour (rgb) AND an updated alpha (a). Alpha is
 // driven toward 1 by the same "vignette strength" that darkens the rgb –
@@ -647,6 +675,109 @@ float4 vignette(float4 color, float2 uv)
   // Push alpha toward 1 in step with how strongly the pixel is vignetted.
   color.a = lerp(color.a, 1.0, strength);
 
+  // No saturate on rgb: vignette is a pure multiplicative darkening with
+  // factor in [0,1], so it cannot produce out-of-range values on its own,
+  // but we must preserve any >1 energy the upstream stages deposited –
+  // the final tonemap is the one place that maps everything to [0,1].
+  // Alpha stays in [0,1] by construction (lerp of two [0,1] values).
+  return color;
+}
+#endif
+
+#if ENABLE_BRIGHTNESS
+// Settings - Brightness (electron-gun drive)
+// Sits at the VERY FRONT of the post-processing chain, right after the
+// terminal texture is sampled. Semantically this is the CRT's front-panel
+// "Brightness/Contrast" knob: it controls how hard the electron gun is
+// driven, and every subsequent optical / electronic effect (bloom halation,
+// scanline modulation, tint filtering, vignette, grain) then acts on that
+// driven signal. Crank it up and bloom naturally flares more, scanlines
+// carve deeper into a brighter base, and the final tonemap has more head-
+// room to compress – exactly how a real tube responds to turning it up.
+//
+// This stage is intentionally LINEAR and UNCLAMPED. It can legitimately
+// push values above 1.0; downstream stages preserve that over-bright
+// energy (none of them saturate anymore), and the final tonemap() is the
+// sole point where everything is mapped back into [0,1]. Soft highlight
+// roll-off lives there, not here.
+//
+// Two knobs:
+//   EXPOSURE : pure linear gain (1.0 = no change, >1 brighter, <1 darker).
+//              Predictable, acts like a camera EV / gun drive.
+//   LIFT     : small additive bias. Raises near-blacks without changing
+//              highlights much (they're already large). Useful when the
+//              combined BLACKLEVEL floor and scanline darkening make the
+//              image feel crushed. 0.0 = off.
+//
+// Typical EXPOSURE range: 1.0 .. 1.8. Past that you're in "overdrive"
+// territory and you'll see the tonemap desaturate highlights (which is
+// physically correct, but can make white text look creamy).
+#define BRIGHTNESS_EXPOSURE     1.25
+#define BRIGHTNESS_LIFT         0.02
+
+float3 brightness(float3 color)
+{
+  // 1. Linear exposure gain – the gun drive.
+  color *= BRIGHTNESS_EXPOSURE;
+
+  // 2. Black-level lift – a small additive bias to pull shadows up.
+  color += BRIGHTNESS_LIFT;
+
+  // NO saturate and NO roll-off here. The value is allowed to exceed 1.0
+  // and will be handled by tonemap() at the end of the chain.
+  return color;
+}
+#endif
+
+#if ENABLE_TONEMAP
+// Settings - Tonemap (display-end compression)
+// The single, final mapping from the unbounded linear-ish working space
+// used throughout the post-processing chain back into the [0,1] display
+// range. Every earlier stage is allowed to produce values >1 (and does,
+// once BRIGHTNESS_EXPOSURE > 1 pushes bright pixels through bloom + the
+// additive refresh line etc.). This function is where all of that over-
+// bright energy is folded back in a visually pleasing way.
+//
+// Curve: Reinhard-with-renormalisation,
+//     f(x) = x * (1 + k) / (1 + x * k)
+// properties:
+//   * f(0)   = 0             blacks stay black
+//   * f(1)   = 1             the legal range is untouched (no mid-tone dim)
+//   * f'(0)  = 1 + k         slight boost near zero (effectively free extra
+//                            contrast in shadows)
+//   * f(∞)   = 1 + 1/k       asymptote: larger k = sharper knee, smaller k
+//                            = gentler roll that saturates slowly
+//
+//   TONEMAP_ROLLOFF  strength of the highlight knee. 0 = hard clip (just
+//                    saturate), 0.25 = a gentle film-ish shoulder, 1.0 =
+//                    very obvious compression that desaturates whites.
+//
+// Applied per-channel. Applying per-channel rather than on luminance keeps
+// the code tiny and, for mostly-saturated terminal colours, looks the
+// same; it does cause slight hue shifts on very bright mixed colours,
+// which for a CRT aesthetic actually reads as "phosphor saturation" and
+// is usually welcome.
+#define TONEMAP_ROLLOFF         0.25
+
+float3 tonemap(float3 color)
+{
+  // Guard against negative values arriving from any additive stage with a
+  // negative contribution (e.g. a refresh-line tint computed below 0); the
+  // Reinhard formula below is monotonic on [0, ∞) but we want clean behaviour
+  // on the whole input range.
+  color = max(color, 0.0);
+
+  // Reinhard knee. When TONEMAP_ROLLOFF == 0 this degenerates to the
+  // identity (color * 1 / 1), so we can apply it unconditionally – the
+  // compiler will fold the constant expression and, for rolloff == 0,
+  // the only effective clamp left is the saturate() below. We write it
+  // as a runtime expression rather than `#if TONEMAP_ROLLOFF > 0` because
+  // HLSL's preprocessor only supports integer constant expressions.
+  color = color * (1.0 + TONEMAP_ROLLOFF) / (1.0 + color * TONEMAP_ROLLOFF);
+
+  // Final safety clamp – after the roll-off the values are already within
+  // [0, 1 + 1/k] for k>0, but saturate() here makes the contract with the
+  // framebuffer explicit and also handles the TONEMAP_ROLLOFF == 0 case.
   return saturate(color);
 }
 #endif
@@ -769,6 +900,17 @@ float4 main(PSInput pin) : SV_TARGET {
   if (inPadding > 0.5) {
     color = float4(Background.rgb, color.a);
   }
+
+  #if ENABLE_BRIGHTNESS
+  // Electron-gun drive: linear exposure + black-level lift, applied FIRST
+  // so every subsequent optical/electronic effect (bloom halation, scan-
+  // line modulation, tint, vignette, grain) sees an already-driven signal
+  // and responds to it the way a real CRT would when you turn the knob up.
+  // Intentionally unclamped – any over-bright values it produces propagate
+  // through the chain and are folded back into [0,1] by tonemap() at the
+  // end.
+  color.rgb = brightness(color.rgb);
+  #endif
    
   #if ENABLE_BLOOM
   color.rgb = bloom(color.rgb, uv);
@@ -791,7 +933,11 @@ float4 main(PSInput pin) : SV_TARGET {
   #endif
   
   #if ENABLE_SCANLINES
-  color.rgb = scanlines(color.rgb, pos);
+  // scanlines() only needs the pixel's Y in SV_POSITION space to compute
+  // its square-wave phase; pass .xy explicitly so HLSL doesn't emit the
+  // "implicit truncation of vector type" warning that the old implicit
+  // float4->float2 conversion used to trigger.
+  color.rgb = scanlines(color.rgb, pos.xy);
   #endif
   
   #if ENABLE_TINT
@@ -812,6 +958,15 @@ float4 main(PSInput pin) : SV_TARGET {
   // viewport including the plastic bezel area, so it would barely touch
   // the glass rim. `glassuv` is the correct [0,1] glass coordinate.
   color = vignette(color, glassuv);
+  #endif
+
+  #if ENABLE_TONEMAP
+  // The one and only place in the chain that maps back into [0,1]. Every
+  // earlier stage preserves over-bright energy; here we compress it with
+  // a gentle Reinhard knee so exposure > 1, bloom halation and additive
+  // effects like refreshLines turn into smooth highlights rather than
+  // hard-clipped plateaus.
+  color.rgb = tonemap(color.rgb);
   #endif
   
   return color;
