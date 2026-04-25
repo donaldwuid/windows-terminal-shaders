@@ -24,7 +24,6 @@ cbuffer PixelShaderSettings : register(b0) {
 
 // Shader Options
 #define ENABLE_CURVE            1
-#define ENABLE_OVERSCAN         1
 #define ENABLE_BEZEL            1
 #define ENABLE_BLOOM            1
 #define ENABLE_BLUR             1
@@ -41,9 +40,6 @@ cbuffer PixelShaderSettings : register(b0) {
 // Settings - Curve
 #define CURVE_INTENSITY         0.4
 
-// Settings - Overscan
-#define OVERSCAN_PERCENTAGE     0.005
-
 // Settings - Screen padding
 // A margin of background colour INSIDE the glass, between the terminal
 // text and the glass edge (so the last row/column of text isn't kissing
@@ -52,7 +48,7 @@ cbuffer PixelShaderSettings : register(b0) {
 //   0.00 -> text fills the glass edge-to-edge
 //   0.04 -> comfortable padding
 //   0.10 -> chunky, very inset text
-#define SCREEN_PADDING          0.02
+#define SCREEN_PADDING          0.003
 
 // Settings - Bezel (plastic shell around the CRT glass)
 // Pure ambient-lit plastic. Each bezel pixel takes its colour from the
@@ -179,28 +175,6 @@ float2 transformCurve(float2 uv) {
   uv *= 0.25;				// zoom
   uv += 0.5;				// move back to center
   return uv;
-}
-#endif
-
-#if ENABLE_OVERSCAN
-// OVERSCAN_PERCENTAGE is the fraction of each edge that's "scanned off the
-// tube" in a classic CRT – i.e. the outer ring of the glass that never
-// receives pixels. We return a Background-coloured, alpha==0 pixel in
-// that ring so main() can treat it as "not text" and skip straight to the
-// bezel/glass overlay code.
-//
-// Detection happens on `screenuv` (the ORIGINAL viewport coordinate, in
-// [0,1]² covering just the glass). We do NOT touch the sampling `uv`
-// here, because by the time this runs that `uv` has been through curve
-// and bezel remapping and is the real texture-sample coordinate.
-float4 overscan(float4 color, float2 screenuv)
-{
-  float2 pad = abs(screenuv - 0.5);
-  if (pad.x > 0.5 - OVERSCAN_PERCENTAGE ||
-      pad.y > 0.5 - OVERSCAN_PERCENTAGE) {
-    return float4(Background.rgb, 0);
-  }
-  return color;
 }
 #endif
 
@@ -804,11 +778,6 @@ float4 main(PSInput pin) : SV_TARGET {
   #endif
 
 //-- Shader goes here --//
-  // Remember the untransformed viewport uv, in [0,1]². Some effects
-  // (refreshLines in particular) need the original screen-space coordinate
-  // so their timing maps 1:1 to the visible glass area, independent of
-  // curve + bezel remapping which might compress uv to a sub-range.
-  float2 screenuv = uv;
 
   #if ENABLE_CURVE
   uv = transformCurve(uv);
@@ -851,21 +820,11 @@ float4 main(PSInput pin) : SV_TARGET {
   #endif
   #endif
   
-  // Temporary color to be substituted
-  float4 color = float4(1,0,1,-1);
-
   // Glass-space uv – in [0,1] across the CRT glass surface, BEFORE the
   // SCREEN_PADDING remap below rescales `uv` for text sampling. Used by
   // effects (like vignette) that want to darken the physical glass edges
   // rather than the terminal text frame.
   float2 glassuv = uv;
-
-  #if ENABLE_OVERSCAN
-  // Paint the outer OVERSCAN_PERCENTAGE ring of the glass as pure
-  // Background (skipping text sampling). `uv` is NOT modified – the text
-  // sampling uv already reflects curve + bezel remapping.
-  color = overscan(color, screenuv);
-  #endif
 
   // Compute the terminal-text sampling uv so the text is inset by
   // SCREEN_PADDING on every side. Inside the padding strip we force the
@@ -888,11 +847,8 @@ float4 main(PSInput pin) : SV_TARGET {
     uv = (uv - SCREEN_PADDING) / (1.0 - 2.0 * SCREEN_PADDING);
   }
 
-  // If no options are selected, this will just display as normal.
-  // This must come after we've adjusted the uv for OVERSCAN.
-  if (color.a < 0) {
-    color = shaderTexture.Sample(samplerState, uv);
-  }
+  // Sample the terminal texture at the (possibly padding-remapped) uv.
+  float4 color = shaderTexture.Sample(samplerState, uv);
 
   // In the padding strip, override the sampled colour with the terminal
   // background so no text sneaks in (the remapped uv above can go outside
@@ -954,9 +910,7 @@ float4 main(PSInput pin) : SV_TARGET {
   // current `uv` has been rescaled for text sampling and may fall outside
   // [0,1] inside the padding strip – feeding that to the vignette formula
   // would make almost every pixel look "near the corner" and darken the
-  // whole screen. `screenuv` isn't right either: it covers the full
-  // viewport including the plastic bezel area, so it would barely touch
-  // the glass rim. `glassuv` is the correct [0,1] glass coordinate.
+  // whole screen. `glassuv` is the correct [0,1] glass coordinate.
   color = vignette(color, glassuv);
   #endif
 
