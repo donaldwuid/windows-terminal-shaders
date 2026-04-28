@@ -80,7 +80,7 @@ cbuffer PixelShaderSettings : register(b0) {
 // To emulate multi-level bloom (pyramid) we sum two Gaussians with different
 // sigmas – a narrow "core" and a wide "halo" – which matches the sum of a
 // mip-chain bloom without ever taking sparse samples.
-#define BLOOM_THRESHOLD         0.3    // luminance below this contributes nothing
+#define BLOOM_THRESHOLD         0.2    // luminance below this contributes nothing
 #define BLOOM_SOFT_KNEE         0.5    // 0 = hard threshold, 1 = very soft
 #define BLOOM_INTENSITY         2.0    // overall bloom strength
 #define BLOOM_CORE_SIGMA        2.0    // narrow Gaussian sigma, in PIXELS
@@ -470,14 +470,150 @@ float3 blacklevel(float3 color)
 #endif
 
 #if ENABLE_REFRESHLINE
+// Settings - RefreshLine
+// A moving artefact that sweeps top-to-bottom, emulating the visual cue
+// left by a CRT's scanning electron beam when seen through a camera or
+// an out-of-sync eye. Real CRTs don't actually show a persistent refresh
+// line in normal viewing – the beam is too fast – but the following
+// composite is what retro shader communities have settled on as "the CRT
+// refresh look":
+//
+//   1. BRIGHT LINE  – a thin, over-bright band at the row the beam is
+//                     currently lighting up. Modelled as a 1D Gaussian
+//                     around the sweep head so its edges feather softly
+//                     into the rows above/below.
+//   2. DARK TRAIL   – a gentle shadow just ABOVE the bright line, in the
+//                     rows the beam has JUST scanned. Reads as the
+//                     phosphor's momentary dip before it settles back to
+//                     its steady glow – i.e. a short trail behind the
+//                     moving beam.
+//
+// Spatial layout along the sweep direction (top → bottom):
+//
+//       ...normal rows above trail...
+//       ░░░░░░░░░░   <- top of trail (faintly dark)
+//       ▓▓▓▓▓▓▓▓▓▓   <- trail deepens toward the beam
+//       ██████████   <- BRIGHT LINE (the beam is HERE)
+//       ...normal rows below, yet to be scanned...
+//
+// Timing: the sweep head moves linearly from y=0 to y=1 over SWEEP_TIME
+// seconds, then rests off-screen for IDLE_TIME seconds before the next
+// sweep. The shader-local `Time` starts at 0 when the shader is enabled,
+// and we deliberately offset the phase so the very first frame already
+// shows an on-screen sweep head at y=0 – there's no long pre-roll wait
+// before the user sees anything happen.
+//
+//   REFRESHLINE_SWEEP_TIME       seconds to traverse the screen once.
+//   REFRESHLINE_IDLE_TIME        seconds of calm between sweeps. 0 =
+//                                continuous back-to-back sweeps.
+//   REFRESHLINE_DARK_WIDTH       fraction of screen height occupied by
+//                                the dark trail behind the beam.
+//   REFRESHLINE_BRIGHT_WIDTH     fraction of screen height for the bright
+//                                line's full-width-at-half-max. Keep
+//                                small (0.003..0.01) for a crisp ridge.
+//                                0 disables the bright line.
+//   REFRESHLINE_BRIGHT_STRENGTH  peak additive brightness of the line in
+//                                linear RGB. Values >1 are fine: tonemap
+//                                will roll them into a saturated streak.
+//                                Typical 0.8..2.0.
+#define REFRESHLINE_SWEEP_TIME      6.0
+#define REFRESHLINE_IDLE_TIME       1.0
+#define REFRESHLINE_DARK_WIDTH      0.05
+#define REFRESHLINE_DARK_STRENGTH   0.8
+#define REFRESHLINE_BRIGHT_WIDTH    0.002
+// Peak additive brightness of the beam line, in linear RGB. Added on top
+// of the already-exposed colour, before tonemap. Calibration:
+//   0.0  – invisible (effect off)
+//   0.1  – a faint, clearly subtler-than-text glow
+//   0.3  – a crisp visible streak (default)
+//   0.6  – assertive, slightly blown-out ridge
+//   1.0+ – tonemap clips into a saturated white hot-streak
+// NOTE: the Gaussian peak is 1.0, so this value IS the peak additive
+// amount you'll see on the brightest row. Start small.
+#define REFRESHLINE_BRIGHT_STRENGTH 0.1
+
+// Margin (in curve-space uv units) by which the sweep head enters from
+// above the visible glass and exits below it. The curve transform pushes
+// the glass corners to roughly ±0.05 outside [0,1], so a margin slightly
+// larger than that guarantees:
+//   * the beam is already fully faded in when it crosses the top edge,
+//   * the beam reaches the actual bottom edge of the glass before the
+//     idle period parks it off-screen,
+//   * no hard cut at either end of the sweep (the Gaussian tail does
+//     the fade-in/fade-out naturally).
+#define REFRESHLINE_SWEEP_MARGIN    0.08
+
+// The `uv` parameter is expected to be in CURVE SPACE – i.e. after
+// transformCurve() but before bezel / padding remaps – so both the bright
+// line and its dark trail naturally arc along the curved glass surface
+// instead of cutting a dead-straight horizontal across the text area.
+// In the flat centre that still looks horizontal; out near the edges it
+// bows into the characteristic U.
 float3 refreshLines(float3 color, float2 uv)
 {
-  float timeOver = fmod(Time / 5, 1.5) - 0.5;
-  float refreshLineColorTint = timeOver - uv.y;
-  if(uv.y > timeOver && uv.y - 0.03 < timeOver ) color.rgb += (refreshLineColorTint * 2.0);
-  // No saturate: the additive bright band is allowed to exceed 1 and will
-  // be compressed by the final tonemap. Nearby pixels thus get a true
-  // over-bright scanline rather than a flat clipped ridge.
+  // --- Phase computation ---
+  // phase in [0, SWEEP_TIME + IDLE_TIME): seconds elapsed within the
+  // current cycle. We use fmod on the shader-local Time. No lead-in
+  // offset is applied, so the first cycle starts with the beam already
+  // on (or just above) the screen exactly when the shader turns on.
+  const float period = REFRESHLINE_SWEEP_TIME + REFRESHLINE_IDLE_TIME;
+  float phase = fmod(Time, period);
+
+  // sweep ∈ [-MARGIN, 1 + MARGIN] while the beam is on-screen; pinned
+  // far off-screen during the idle period so neither the bright line
+  // nor the dark trail touch any visible pixel.
+  //
+  // Why the margin? `uv` here is in CURVE SPACE, which pushes the glass
+  // corners to roughly ±0.05 outside [0,1]. If sweep stopped at 1.0 the
+  // beam would disappear while ~5% of the visible glass is still un-
+  // scanned – i.e. the line would "end" noticeably above the bottom of
+  // the screen. Extending sweep to 1 + MARGIN ensures the beam actually
+  // reaches the physical bottom of the glass. Entering from -MARGIN on
+  // the top side gives a symmetric Gaussian fade-in.
+  float sweep;
+  if (phase < REFRESHLINE_SWEEP_TIME) {
+    float t = phase / REFRESHLINE_SWEEP_TIME;          // 0 → 1 over SWEEP_TIME
+    sweep = -REFRESHLINE_SWEEP_MARGIN
+          + t * (1.0 + 2.0 * REFRESHLINE_SWEEP_MARGIN);
+  } else {
+    // Park the head far off-screen (below the bottom) so the Gaussian's
+    // tail cannot reach any visible pixel during the idle gap.
+    sweep = 1.0 + 10.0;
+  }
+
+  // --- 1. Dark trail ABOVE the bright line ---
+  // A pixel is in the trail when it is just above the sweep head, i.e.
+  // `sweep - uv.y` is in (0, DARK_WIDTH]. Darkening grows linearly with
+  // proximity to the head: deepest right behind the beam, fading to 0
+  // at the top of the trail.
+  float behindBeam = sweep - uv.y;     // >0 => already scanned
+  if (behindBeam > 0.0 && behindBeam < REFRESHLINE_DARK_WIDTH) {
+    // Normalised closeness to the beam: 1 right behind it, 0 at the
+    // trail's top edge. Multiplying by DARK_WIDTH*2 keeps the previous
+    // "depth of the shadow" scale so the DARK_WIDTH knob also controls
+    // how dark the trail gets (wider trail <=> slightly darker peak).
+    float depth = (REFRESHLINE_DARK_WIDTH - behindBeam);
+    color.rgb -= depth * REFRESHLINE_DARK_STRENGTH;
+  }
+
+  // --- 2. Bright line AT the sweep head ---
+  // 1D Gaussian so the line feathers into the neighbouring rows instead
+  // of showing hard cuts, even if BRIGHT_WIDTH is made large. Sigma is
+  // set so that BRIGHT_WIDTH corresponds roughly to the visible FWHM
+  // (FWHM ≈ 2.355 · sigma).
+  float sigma = REFRESHLINE_BRIGHT_WIDTH * (1.0 / 2.355);
+  float d     = uv.y - sweep;          // signed distance to beam
+  // Early-out: past ~4σ the Gaussian is <0.0004 and visually zero. This
+  // keeps the effect essentially free for all pixels far from the beam.
+  if (abs(d) < 4.0 * sigma) {
+    float gaussian = exp(-(d * d) / (2.0 * sigma * sigma + 1e-8));
+    color.rgb += REFRESHLINE_BRIGHT_STRENGTH * gaussian;
+  }
+
+  // No saturate: the subtractive trail may push values negative and the
+  // additive bright line may push them past 1. Both are handed to the
+  // final tonemap, which folds everything back into the legal display
+  // range and gives the bright line its clipped-white "hot streak" feel.
   return color;
 }
 #endif
@@ -604,9 +740,9 @@ float3 grain(float3 color, float2 uv)
 //                        <1  -> fast start, gentle tail (darkens quickly
 //                               away from the ellipse and then holds).
 //                      Typical useful range: 0.4 .. 4.0.
-#define VIGNETTE_START          0.5
-#define VIGNETTE_END            1.9
-#define VIGNETTE_INTENSITY      0.4
+#define VIGNETTE_START          0.2
+#define VIGNETTE_END            1.6
+#define VIGNETTE_INTENSITY      0.2
 #define VIGNETTE_CURVE          8
 
 // Returns the vignette'd colour (rgb) AND an updated alpha (a). Alpha is
@@ -783,6 +919,20 @@ float4 main(PSInput pin) : SV_TARGET {
   uv = transformCurve(uv);
   #endif
 
+  // Curve-space uv – snapshot of the viewport coordinate AFTER the CRT
+  // curvature has been applied but BEFORE the bezel and SCREEN_PADDING
+  // remaps squeeze it into the text sampling range. Effects that model
+  // something happening on the GLASS SURFACE (rather than inside the
+  // terminal content) should drive their spatial pattern from this
+  // coordinate so they inherit the curvature – e.g. the refresh-line
+  // sweep, whose bright band is the electron beam's current scanning row
+  // and therefore bows into a U shape as it crosses the curved glass.
+  //
+  // Note: outside the glass (bezel region) this uv goes outside [0,1];
+  // that's fine because effects using it are called after the bezel
+  // early-out, so those out-of-range values are never evaluated.
+  float2 curveuv = uv;
+
   #if ENABLE_BEZEL
   // After curve, the viewport's uv range is roughly [-C, 1+C] where C is
   // the amount the CRT curvature bulges the corners outward (about 0.05
@@ -885,7 +1035,11 @@ float4 main(PSInput pin) : SV_TARGET {
   #endif
   
   #if ENABLE_REFRESHLINE
-  color.rgb = refreshLines(color.rgb, uv);
+  // Drive the refresh-line sweep from the curve-space uv so the bright
+  // band follows the glass curvature (the beam scans the curved surface,
+  // so its instantaneous row is a U-shaped arc, not a flat horizontal
+  // line across the text area).
+  color.rgb = refreshLines(color.rgb, curveuv);
   #endif
   
   #if ENABLE_SCANLINES
