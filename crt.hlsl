@@ -25,12 +25,17 @@ cbuffer PixelShaderSettings : register(b0) {
 // Shader Options
 #define ENABLE_CURVE            1
 #define ENABLE_BEZEL            1
+#define ENABLE_CHROMA           1   // radial chromatic aberration + fixed RGB convergence offsets
 #define ENABLE_BLOOM            1
+#define ENABLE_PHOSPHOR_VEIL    1   // extra ultra-wide low-threshold bloom ("phosphor haze")
 #define ENABLE_BLUR             1
 #define ENABLE_GRAYSCALE        0
 #define ENABLE_BLACKLEVEL       1
 #define ENABLE_REFRESHLINE      0
 #define ENABLE_SCANLINES        1
+#define ENABLE_SHADOWMASK       0   // aperture-grille / slot-mask RGB phosphor stripe pattern
+#define ENABLE_DOTPITCH         1   // thin dark lines between terminal cells (pixel grid)
+#define ENABLE_HALATION_RING    1   // warm inner glow rim around the vignette (tube-wall halation)
 #define ENABLE_TINT             0
 #define ENABLE_GRAIN            0
 #define ENABLE_VIGNETTE         1
@@ -100,6 +105,123 @@ cbuffer PixelShaderSettings : register(b0) {
 #define BLOOM_DIRECTIONS        8      // 1D-Gaussian rays averaged for isotropy
                                        // (4 = cheaper but slight "X" bias;
                                        //  8 = visually circular; 16 = overkill)
+
+// Settings - Phosphor Veil
+// Additional ultra-wide, very low-threshold bloom layer applied on top of
+// the BLOOM core+halo. Models the diffuse haze of the phosphor coating
+// and the glass itself – every pixel (not just bright ones) leaks a
+// little light into its neighbourhood, so the tube never looks perfectly
+// crisp even on mid-grey content. Runs the same isotropic Gaussian as
+// the bloom stage but with:
+//   * threshold near 0 -> all pixels contribute, not only highlights
+//   * sigma much larger than BLOOM_HALO_SIGMA -> soft full-screen haze
+//   * small weight                        -> tube looks hazy, not washed out
+// This is a STATIC spatial effect – no Time used.
+#define VEIL_SIGMA              24.0   // very wide Gaussian, in PIXELS
+#define VEIL_WEIGHT             0.12   // how much haze we add on top
+
+// Settings - Chromatic Aberration & Convergence
+// Two small, complementary lens/tube artefacts implemented with a single
+// set of 3 texture samples (one per channel):
+//   * CHROMA_RADIAL      : R is pushed AWAY from the screen centre, B is
+//                          pulled towards it. Strength grows with r^2 so
+//                          the centre stays crisp and the edges smear –
+//                          exactly how a cheap camera lens or a curved
+//                          CRT faceplate behaves.
+//   * CHROMA_CONVERGENCE : a constant per-channel pixel offset applied
+//                          uniformly across the whole screen. Models the
+//                          small mis-alignment of the three electron
+//                          guns in a real CRT (you can usually see the
+//                          R and B fringes on white text even in the
+//                          middle of the tube).
+// Both are measured in PIXELS (converted to uv via 1/Resolution). Set
+// either block to 0 to disable that sub-effect.
+//
+// CHROMA_RADIAL : peak radial offset, in PIXELS, reached at the screen
+//                 corner. Larger = more visible coloured fringes on edge
+//                 text. Calibration:
+//                    1.0  -> almost invisible
+//                    2.0  -> very subtle (old default)
+//                    8.0  -> default, clearly visible amber/blue fringes
+//                            on text near the corners
+//                   16.0  -> aggressive, "VHS through a CRT" look
+//                   32.0  -> over-the-top stylised
+// CHROMA_FALLOFF : exponent on the normalised radial distance. Controls
+//                  WHERE the smearing kicks in:
+//                    1.0 -> linear  (offset starts at the centre and
+//                           grows steadily – soft halo everywhere)
+//                    2.0 -> quadratic (the old behaviour; mild centre,
+//                           moderate corners)
+//                    4.0 -> default; the centre 60% of the screen stays
+//                           crisp and the outer 40% smears hard
+//                    8.0 -> only the very corners smear, rest is sharp
+//                  Use this when you want big corner fringes WITHOUT
+//                  losing crispness on text in the middle of the screen.
+// CHROMA_CENTER_DEAD : radius (in [0,1] of half-screen) of a fully-sharp
+//                  zone around the centre. Inside this radius offsets
+//                  are forced to 0, so cursor/typing area is always
+//                  pixel-perfect even with high RADIAL. Set to 0 to
+//                  disable.
+#define CHROMA_RADIAL           5.0
+#define CHROMA_FALLOFF          1.0
+#define CHROMA_CENTER_DEAD      0.1
+#define CHROMA_CONV_R           float2( 0.4,  0.2)  // R gun offset, pixels
+#define CHROMA_CONV_G           float2( 0.0,  0.0)  // G is the reference
+#define CHROMA_CONV_B           float2(-0.4, -0.2)  // B gun offset, pixels
+
+// Settings - Shadow Mask (aperture grille + slot mask)
+// Pattern of RGB phosphor stripes that every CRT had physically laminated
+// to the inside of its glass. We model it with one cheap arithmetic:
+//   * the horizontal position picks which of R/G/B is "lit" in this
+//     column -> pure aperture-grille (vertical stripes) look, à la
+//     Trinitron
+//   * the vertical position optionally shifts the column assignment every
+//     other row so adjacent stripes are offset -> slot-mask look, which
+//     reads as a softer grid rather than hard vertical bars
+// Shape:
+//   SHADOWMASK_CELL       : width of one R/G/B triad, in PIXELS. Good
+//                           values follow the terminal's `Scale`; defaults
+//                           to 3 * Scale so each channel gets exactly one
+//                           scaled pixel column.
+//   SHADOWMASK_SLOT       : 0 -> pure aperture grille (Trinitron stripes)
+//                           1 -> slot mask (stripes staggered every row)
+//   SHADOWMASK_BRIGHT     : multiplier for the "lit" channel    (>=1)
+//   SHADOWMASK_DIM        : multiplier for the two "dim" channels (<=1)
+//   SHADOWMASK_STRENGTH   : 0 = effect off, 1 = full pattern. Blends the
+//                           mask against identity (1,1,1) so you can dial
+//                           it down without editing the bright/dim knobs.
+#define SHADOWMASK_CELL         (3.0 * Scale)
+#define SHADOWMASK_SLOT         1        // 0 = aperture grille, 1 = slot mask
+#define SHADOWMASK_BRIGHT       1.25
+#define SHADOWMASK_DIM          0.55
+#define SHADOWMASK_STRENGTH     0.5
+
+// Settings - Dot Pitch
+// A 1-pixel-thin darker line between adjacent terminal cells. Purely
+// decorative – gives the image the faint "grid of dots" feel that a
+// real phosphor mask produces at normal viewing distance. Driven by
+// `pos.xy` (SV_POSITION space) and `Scale` so it snaps to the terminal's
+// native cell size.
+//   DOTPITCH_THICKNESS  fraction of a cell, in [0, 0.5], that is darkened.
+//                       0.03 -> hairline grid, 0.15 -> chunky.
+//   DOTPITCH_DARKEN     how much darker the gap is (0 = invisible,
+//                       1 = completely black).
+#define DOTPITCH_THICKNESS      0.06
+#define DOTPITCH_DARKEN         0.4
+
+// Settings - Halation Ring
+// Warm inner glow painted just inside the vignette's darkening band.
+// Models the soft light scattered back from the tube wall / bezel trim
+// into the viewer's side of the glass – a classic CRT look that sits
+// between the pure blackening of a modern LCD vignette and the red-
+// orange haze of an old tube. Only used when ENABLE_VIGNETTE is on; the
+// ring rides on the vignette's own smoothstep ramp so the two effects
+// stay spatially registered.
+//   HALATION_COLOR      tint of the rim light (linear RGB). Warm amber
+//                       reads most "CRT"; bluish white reads "monitor".
+//   HALATION_STRENGTH   peak additive intensity at the ring's centre.
+#define HALATION_COLOR          float3(0.9, 0.45, 0.20)
+#define HALATION_STRENGTH       0.02
 
 // Settings - Blur
 #define BLUR_MULTIPLIER         1.05
@@ -423,6 +545,67 @@ float3 bloom(float3 color, float2 uv)
 }
 #endif
 
+#if ENABLE_PHOSPHOR_VEIL
+// Number of 1D Gaussian rays averaged for the veil. Independent of
+// BLOOM_DIRECTIONS so the veil can be used even when ENABLE_BLOOM=0.
+// 6 is usually enough – the veil is so wide that angular sampling
+// error is invisible.
+#define VEIL_DIRECTIONS         6
+
+// Unbiased phosphor haze. Unlike the highlight-only `bloom()`, the veil
+// takes the FULL image (no prefilter threshold) through a very-wide
+// Gaussian, so even mid-grey content contributes. The result is a soft
+// full-screen glow that never looks like "bright pixels flaring" – it
+// looks like "the phosphor itself isn't perfectly sharp", which is the
+// physically correct behaviour for a real CRT coating.
+//
+// Implementation note: we deliberately do NOT reuse the bloom prefilter
+// (which zeroes low-luminance pixels). A dedicated inline averager per
+// direction keeps the cost to one extra Gaussian-shaped pass, but
+// without the threshold.
+float3 veilBlur1D(float2 uv, float2 dirTexel, float sigma)
+{
+  const float linearOffsets[3] = { 1.38461538, 3.23076923, 5.07692308 };
+  float inv2s2 = 1.0 / (2.0 * sigma * sigma + 1e-6);
+  float w0 = 1.0;
+  float w1 = exp(-linearOffsets[0] * linearOffsets[0] * inv2s2);
+  float w2 = exp(-linearOffsets[1] * linearOffsets[1] * inv2s2);
+  float w3 = exp(-linearOffsets[2] * linearOffsets[2] * inv2s2);
+  float wSum = w0 + 2.0 * (w1 + w2 + w3);
+  w0 /= wSum; w1 /= wSum; w2 /= wSum; w3 /= wSum;
+
+  float2 o1 = dirTexel * linearOffsets[0];
+  float2 o2 = dirTexel * linearOffsets[1];
+  float2 o3 = dirTexel * linearOffsets[2];
+
+  float3 c = shaderTexture.Sample(samplerState, uv).rgb * w0;
+  c += shaderTexture.Sample(samplerState, uv + o1).rgb * w1;
+  c += shaderTexture.Sample(samplerState, uv - o1).rgb * w1;
+  c += shaderTexture.Sample(samplerState, uv + o2).rgb * w2;
+  c += shaderTexture.Sample(samplerState, uv - o2).rgb * w2;
+  c += shaderTexture.Sample(samplerState, uv + o3).rgb * w3;
+  c += shaderTexture.Sample(samplerState, uv - o3).rgb * w3;
+  return c;
+}
+
+float3 phosphorVeil(float3 color, float2 uv)
+{
+  float2 texel = 1.0 / Resolution;
+  float3 acc = 0.0;
+  [unroll]
+  for (int i = 0; i < VEIL_DIRECTIONS; ++i)
+  {
+    float  theta = (3.14159265 / (float)VEIL_DIRECTIONS) * (float)i;
+    float2 dir   = float2(cos(theta), sin(theta)) * texel;
+    acc += veilBlur1D(uv, dir, VEIL_SIGMA);
+  }
+  acc /= (float)VEIL_DIRECTIONS;
+
+  // Additive – tonemap clamps at the end.
+  return color + acc * VEIL_WEIGHT;
+}
+#endif
+
 #if ENABLE_BLUR
 static const float blurWeights[9]={0.0, 0.092, 0.081, 0.071, 0.061, 0.051, 0.041, 0.031, 0.021};
 
@@ -686,33 +869,216 @@ float3 refreshLines(float3 color, float2 uv)
 
 #if ENABLE_SCANLINES
 // retro.hlsl
-#define SCANLINE_FACTOR 0.5
-#define SCALED_SCANLINE_PERIOD Scale
+//
+// A real CRT shows scanlines as ∪-shaped arcs (concave-up, "smiles"):
+// the glass faceplate bulges OUTWARD toward the viewer, so the centre of
+// the screen is closer to you than the edges. A horizontal row of
+// phosphor, projected onto the viewer's flat field of view, therefore
+// has its two ends pushed away (= upward in screen y) while its centre
+// stays where it is. The result, per scanline, is:
+//
+//      left ─╮               ╭─ right        ← ∪ (concave-up)
+//             ╰─────────────╯
+//              centre lowest
+//
+// Note: this is the OPPOSITE of what you get from naïvely re-using
+// `transformCurve()`'s output as a phase coordinate – that mapping
+// already pushes the corners up, so a flat horizontal line sampled in
+// curve space appears as ∩ (concave-DOWN). We instead build a dedicated
+// "scanline phase" that does the right ∪ correction directly.
+//
+// Settings:
+//   SCANLINE_DARKNESS    depth of the dark trough between bright rows.
+//                        0.0 -> rows blend into solid colour (effect off)
+//                        0.5 -> classic 50/50 modulation (subtle)
+//                        0.7 -> default, clearly visible stripes
+//                        1.0 -> rows go to full black between stripes
+//   SCANLINE_THICKNESS   shape of the bright row's vertical profile.
+//                        Implemented as the exponent on sin^2; the
+//                        identity exponent is 1.0.
+//                        0.5 -> very fat rows, thin dark gap
+//                        1.0 -> default sin^2 profile
+//                        2.0 -> thinner bright rows on a wider dark bg
+//                        Use this knob to adjust the bright/dark RATIO
+//                        without changing how dark the dark part is.
+//   SCANLINE_CURVATURE   strength of the ∪ bow, in uv units. Each
+//                        scanline becomes a parabola
+//                            y = phase + k * (x - 0.5)^2
+//                        so this is exactly how high the two corners
+//                        rise above the row's centre, in [0,1] uv.
+//                        0.00 -> dead-flat horizontal scanlines
+//                        0.04 -> default, subtle smile
+//                        0.10 -> strong U like a heavily curved CRT
+//                        0.00 also restores the old "flat scanlines"
+//                        behaviour identically.
+#define SCANLINE_DARKNESS    0.4
+#define SCANLINE_THICKNESS   0.8
+#define SCANLINE_CURVATURE   0.04
 
-float squareWave(float y)
+// Compute the modulation multiplier for a given vertical phase `y` in uv
+// units, where `period` is the height of one bright+dark cycle (also in
+// uv units). sin^2 gives the smooth bright-row-with-soft-edges profile;
+// raising it to SCANLINE_THICKNESS reshapes how thick the bright row is
+// vs. the dark gap, without changing the trough depth.
+float scanlineIntensity(float y, float period)
 {
-  return 1 - (floor(y / SCALED_SCANLINE_PERIOD) % 2) * SCANLINE_FACTOR;
+  float s = sin(3.14159265 * y / max(period, 1e-5));
+  s = s * s;                                    // sin^2 in [0,1]
+  s = pow(saturate(s), SCANLINE_THICKNESS);     // reshape thickness
+  return lerp(1.0 - SCANLINE_DARKNESS, 1.0, s);
 }
 
+// Legacy flat-screen scanlines – kept for callers that explicitly want
+// dead-horizontal stripes locked to physical pixel rows. Drives the
+// phase from SV_POSITION.y so the pitch is exactly `Scale` pixels.
 float3 scanlines(float3 color, float2 pos)
 {
-  float wave = squareWave(pos.y);
+  float wave = scanlineIntensity(pos.y, Scale);
+  return color * wave;
+}
 
-  // TODO:GH#3929 make this configurable.
-  // Remove the && false to draw scanlines everywhere.
-  // No saturate: values >1 coming in from bloom/brightness stay >1 after
-  // the multiplicative darkening (bright bands remain bright even on dark
-  // rows), and the tonemap handles the final compression.
-  if (length(color.rgb) < 0.2 && false)
-  {
-    return color + wave * 0.1;
-  }
-  else
-  {
-    return color * wave;
-  }
+// Curve-aware scanlines that bow into ∪ shape (concave-up), matching how
+// a real outward-bulging CRT faceplate displays a horizontal phosphor row.
+//
+// `uv` here is glass-space uv in [0,1] over the visible glass surface
+// (passed in as `glassuv` from main()). We do NOT use `curveuv` because
+// the CRT curve already pushes corners outward – feeding that back in
+// would double-curve and flip the bow into ∩.
+//
+// Phase construction:
+//     phase(x, y) = y - k * (x - 0.5)^2
+// so the "iso-phase" contours – i.e. where one bright stripe sits –
+// satisfy   y = phase + k*(x-0.5)^2,  a parabola with the centre LOWEST
+// and the two ends rising symmetrically. That's exactly the ∪ we want.
+//
+// Period is expressed as "one row per `Scale` physical pixels" so the
+// stripes match the terminal's cell grid regardless of window size.
+float3 scanlinesCurved(float3 color, float2 uv)
+{
+  float period = Scale / max(Resolution.y, 1.0);
+  float dx     = uv.x - 0.5;
+  float phase  = uv.y - SCANLINE_CURVATURE * dx * dx;
+  float wave   = scanlineIntensity(phase, period);
+  return color * wave;
 }
 // end - retro.hlsl
+#endif
+
+#if ENABLE_SHADOWMASK
+// Per-pixel RGB stripe mask. `pos` is SV_POSITION (pixel space) so the
+// stripes are locked to the physical display – they don't warp with the
+// CRT curve or the screen padding, which is how a real phosphor mask
+// behaves (it's printed on the inside of the glass, not on the image).
+//
+// Returns a colour-triplet multiplier in roughly [DIM, BRIGHT]^3. We
+// construct it as
+//     mask = DIM + (BRIGHT - DIM) * (which channel is "lit" in this column)
+// and then lerp toward (1,1,1) by (1 - STRENGTH) so the mask can be
+// dialled down without touching the bright/dim knobs.
+float3 shadowMask(float2 pos)
+{
+  // Cell size can collapse to ~0 if Scale is ever tiny; keep a floor.
+  float cell = max(SHADOWMASK_CELL, 1.0);
+
+  // Horizontal phase: integer column index inside one R/G/B triad.
+  int col = ((int)floor(pos.x / cell)) % 3;
+  if (col < 0) col += 3;
+
+  // Slot-mask: every other row shifts the triad by one column so stripes
+  // are staggered vertically instead of running as clean verticals.
+  #if SHADOWMASK_SLOT
+  int row = ((int)floor(pos.y / cell)) % 2;
+  if (row < 0) row += 2;
+  col = (col + row) % 3;
+  #endif
+
+  float3 lit = float3(col == 0, col == 1, col == 2);
+  float3 mask = SHADOWMASK_DIM + (SHADOWMASK_BRIGHT - SHADOWMASK_DIM) * lit;
+  return lerp(float3(1.0, 1.0, 1.0), mask, SHADOWMASK_STRENGTH);
+}
+#endif
+
+#if ENABLE_DOTPITCH
+// Thin dark lines between adjacent terminal cells. Uses `frac` in cell-
+// space so each cell is drawn identically and only the gap between cells
+// darkens. Purely multiplicative, cannot produce out-of-range values.
+float dotPitch(float2 pos)
+{
+  float2 f = frac(pos / max(Scale, 1e-5));
+  // Distance from the nearest cell boundary, in cell units.
+  float dx = min(f.x, 1.0 - f.x);
+  float dy = min(f.y, 1.0 - f.y);
+  float d  = min(dx, dy);
+  // Smoothstep so the edge isn't a razor-sharp aliased line.
+  float gap = 1.0 - smoothstep(0.0, DOTPITCH_THICKNESS, d);
+  return 1.0 - gap * DOTPITCH_DARKEN;
+}
+#endif
+
+#if ENABLE_CHROMA
+// Lens-style radial chromatic aberration plus a constant per-channel
+// convergence offset. One sample per channel; the three samples replace
+// the usual single `shaderTexture.Sample(...)` at the top of the post-fx
+// chain. Works in the text-sampling uv space (AFTER curve / bezel /
+// padding remaps) because that's the space in which `uv` is measured
+// when we hand it to the sampler.
+//
+// Radial part: offset grows like r^2 where r is the distance from the
+// centre of the glass. Centre stays crisp, edges smear – matches both
+// the lens aberration a camera adds when filming a CRT and the faceplate
+// dispersion the glass itself contributes.
+//
+// Offset model (radial part):
+//   1. Compute normalised radial distance n = |uv - 0.5| / 0.5
+//      so n = 0 at the centre and n = sqrt(2) ≈ 1.414 at the corner.
+//   2. Subtract a small dead-zone radius and re-normalise so the centre
+//      keeps perfectly sharp text:
+//         m = max(n - CHROMA_CENTER_DEAD, 0) / (1 - CHROMA_CENTER_DEAD)
+//   3. Reshape with a configurable exponent so the smearing kicks in
+//      late and grows hard at the edge:
+//         k = pow(saturate(m), CHROMA_FALLOFF)
+//   4. Multiply by the unit direction and the peak pixel offset:
+//         offset = (dir / |dir|) * k * CHROMA_RADIAL * texel
+//
+// Net effect: with default CHROMA_FALLOFF = 4 and CHROMA_RADIAL = 8 px
+// the centre 60–70% of the screen has effectively zero offset, then the
+// outer rim accelerates to the full ±8 px split. This is what gives a
+// sharp middle and obvious coloured fringes at the edges.
+float3 chromaSample(float2 uv)
+{
+  float2 texel = 1.0 / Resolution;
+  float2 dir   = uv - 0.5;
+  float  r     = length(dir);
+
+  // Normalised radial distance, scaled so n ≈ 1.0 at edge midpoints and
+  // ≈ 1.414 at the corners. (We keep the value uncapped so corners DO
+  // reach a stronger offset than edge midpoints – which matches lens
+  // physics: the corner is the worst place for chromatic aberration.)
+  float n = r * 2.0;
+
+  // Subtract dead-zone and renormalise.
+  float m = max(n - CHROMA_CENTER_DEAD, 0.0)
+          / max(1.0 - CHROMA_CENTER_DEAD, 1e-5);
+
+  // Power-law shaping. Note: we do NOT saturate before pow – we WANT
+  // corners (m > 1) to overshoot a little, which makes the very tips
+  // smear extra hard. If you'd rather cap exactly at CHROMA_RADIAL,
+  // wrap m in saturate() below.
+  float k = pow(max(m, 0.0), CHROMA_FALLOFF);
+
+  // Unit radial direction (centre is exactly 0,0 – guard div-by-zero).
+  float2 udir   = (r > 1e-5) ? dir / r : float2(0.0, 0.0);
+  float2 radial = udir * (k * CHROMA_RADIAL) * texel;
+
+  float2 uvR = uv + radial + CHROMA_CONV_R * texel;
+  float2 uvG = uv          + CHROMA_CONV_G * texel;
+  float2 uvB = uv - radial + CHROMA_CONV_B * texel;
+
+  float r_ = shaderTexture.Sample(samplerState, uvR).r;
+  float g_ = shaderTexture.Sample(samplerState, uvG).g;
+  float b_ = shaderTexture.Sample(samplerState, uvB).b;
+  return float3(r_, g_, b_);
+}
 #endif
 
 #if ENABLE_TINT
@@ -848,6 +1214,19 @@ float4 vignette(float4 color, float2 uv)
   float factor   = 1.0 - strength;
 
   color.rgb *= factor;
+
+  #if ENABLE_HALATION_RING
+  // Warm rim light riding on the vignette's own gradient. `t` peaks at
+  // different points across the screen; `t*(1-t)` is a bell with its
+  // maximum at t=0.5 – i.e. right in the middle of the vignette's ramp,
+  // which is where the tube-wall halation looks most natural (hottest
+  // just inside the darkened band, fading toward the crisp centre AND
+  // toward the fully black corner). The ×4 renormalises the bell so its
+  // peak value is 1.0.
+  float ring = t * (1.0 - t) * 4.0;
+  color.rgb += HALATION_COLOR * HALATION_STRENGTH * ring;
+  #endif
+
   // Push alpha toward 1 in step with how strongly the pixel is vignetted.
   color.a = lerp(color.a, 1.0, strength);
 
@@ -888,7 +1267,7 @@ float4 vignette(float4 color, float2 uv)
 // Typical EXPOSURE range: 1.0 .. 1.8. Past that you're in "overdrive"
 // territory and you'll see the tonemap desaturate highlights (which is
 // physically correct, but can make white text look creamy).
-#define BRIGHTNESS_EXPOSURE     1.25
+#define BRIGHTNESS_EXPOSURE     1.5
 #define BRIGHTNESS_LIFT         0.02
 
 float3 brightness(float3 color)
@@ -1064,7 +1443,19 @@ float4 main(PSInput pin) : SV_TARGET {
   }
 
   // Sample the terminal texture at the (possibly padding-remapped) uv.
-  float4 color = shaderTexture.Sample(samplerState, uv);
+  // With ENABLE_CHROMA on we take one sample per channel with slightly
+  // different offsets to model radial chromatic aberration + electron-gun
+  // convergence error. The alpha is taken from the centre sample.
+  float4 color;
+  #if ENABLE_CHROMA
+  {
+    float3 rgb = chromaSample(uv);
+    float  a   = shaderTexture.Sample(samplerState, uv).a;
+    color = float4(rgb, a);
+  }
+  #else
+  color = shaderTexture.Sample(samplerState, uv);
+  #endif
 
   // In the padding strip, override the sampled colour with the terminal
   // background so no text sneaks in (the remapped uv above can go outside
@@ -1086,6 +1477,12 @@ float4 main(PSInput pin) : SV_TARGET {
    
   #if ENABLE_BLOOM
   color.rgb = bloom(color.rgb, uv);
+  #endif
+
+  #if ENABLE_PHOSPHOR_VEIL
+  // Full-image soft haze on top of the highlight-only bloom. Small weight,
+  // very wide sigma -> the tube looks hazy, not blown out.
+  color.rgb = phosphorVeil(color.rgb, uv);
   #endif
   
   #if ENABLE_BLUR
@@ -1109,11 +1506,25 @@ float4 main(PSInput pin) : SV_TARGET {
   #endif
   
   #if ENABLE_SCANLINES
-  // scanlines() only needs the pixel's Y in SV_POSITION space to compute
-  // its square-wave phase; pass .xy explicitly so HLSL doesn't emit the
-  // "implicit truncation of vector type" warning that the old implicit
-  // float4->float2 conversion used to trigger.
-  color.rgb = scanlines(color.rgb, pos.xy);
+  // Curve-aware scanlines that bow into ∪ shape (concave-up), matching
+  // how an outward-bulging CRT faceplate displays a horizontal phosphor
+  // row to the viewer. Driven from glass-space uv (in [0,1] over the
+  // visible glass) so each stripe is a clean parabola whose centre sits
+  // LOWER than its two ends. Pitch is one row per `Scale` pixels.
+  color.rgb = scanlinesCurved(color.rgb, glassuv);
+  #endif
+
+  #if ENABLE_SHADOWMASK
+  // RGB phosphor stripe mask (aperture grille or slot mask). Applied AFTER
+  // scanlines so the two structures combine into a full CRT "dot grid"
+  // instead of overwriting each other.
+  color.rgb *= shadowMask(pos.xy);
+  #endif
+
+  #if ENABLE_DOTPITCH
+  // Thin dark lines between terminal cells. Purely multiplicative, keeps
+  // its effect local to cell boundaries.
+  color.rgb *= dotPitch(pos.xy);
   #endif
   
   #if ENABLE_TINT
