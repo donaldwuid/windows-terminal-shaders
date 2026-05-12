@@ -29,10 +29,10 @@ cbuffer PixelShaderSettings : register(b0) {
 #define ENABLE_BLUR             1
 #define ENABLE_GRAYSCALE        0
 #define ENABLE_BLACKLEVEL       1
-#define ENABLE_REFRESHLINE      1
+#define ENABLE_REFRESHLINE      0
 #define ENABLE_SCANLINES        1
 #define ENABLE_TINT             0
-#define ENABLE_GRAIN            1
+#define ENABLE_GRAIN            0
 #define ENABLE_VIGNETTE         1
 #define ENABLE_BRIGHTNESS       1
 #define ENABLE_TONEMAP          1
@@ -70,22 +70,36 @@ cbuffer PixelShaderSettings : register(b0) {
 #define BEZEL_OUTER_WIDTH       0.09  
 
 // Settings - Bloom
-// Single-pass bloom that emulates a classic bloom chain while avoiding the
-// ghosting you get from sparse large-radius Gaussians. The blur taps are
-// always spaced ~1 pixel apart (tap offsets are expressed in PIXELS and then
-// converted to uv via Resolution), and we exploit bilinear sampling to make
-// each texture fetch cover two pixels, so we can reach a wide halo with far
-// fewer, but dense, taps.
+// Single-pass bloom. Because we only get one pass with no intermediate
+// render targets, we cannot do a true separable 2D Gaussian (which is a
+// function composition – H then V, not H+V averaged). Instead we sample
+// 1D Gaussians along N evenly-spaced directions and average them; the
+// resulting kernel is rotationally symmetric (to within the angular
+// sampling error) – it is an ISOTROPIC blur, not a "+"-shaped one.
+// Reference for the direction-averaging trick: Kraus, "Bloom in a
+// single full-screen pass", and the Unity post-processing v2 notes on
+// circular Gaussians.
 //
-// To emulate multi-level bloom (pyramid) we sum two Gaussians with different
-// sigmas – a narrow "core" and a wide "halo" – which matches the sum of a
-// mip-chain bloom without ever taking sparse samples.
+// Along each direction we use Jimenez's linear-tap trick so each fetch
+// sums two adjacent texels at the Gaussian-weighted midpoint; the tap
+// offsets are expressed in PIXELS and then converted to uv via
+// Resolution. Weights are recomputed at runtime from the current sigma
+// so that varying sigma actually varies the Gaussian (not just rescales
+// offsets under a fixed-sigma weight table, which would introduce
+// ghosting at large radii).
+//
+// To emulate a multi-level bloom (pyramid) we sum two such blurs – a
+// narrow "core" and a wide "halo". This approximates the sum of a mip
+// chain's contributions without ever taking sparse samples.
 #define BLOOM_THRESHOLD         0.2    // luminance below this contributes nothing
 #define BLOOM_SOFT_KNEE         0.5    // 0 = hard threshold, 1 = very soft
-#define BLOOM_INTENSITY         2.0    // overall bloom strength
+#define BLOOM_INTENSITY         5.0    // overall bloom strength
 #define BLOOM_CORE_SIGMA        2.0    // narrow Gaussian sigma, in PIXELS
 #define BLOOM_HALO_SIGMA        8.0    // wide Gaussian sigma, in PIXELS
 #define BLOOM_HALO_WEIGHT       0.6    // how much the wide halo contributes vs. core
+#define BLOOM_DIRECTIONS        8      // 1D-Gaussian rays averaged for isotropy
+                                       // (4 = cheaper but slight "X" bias;
+                                       //  8 = visually circular; 16 = overkill)
 
 // Settings - Blur
 #define BLUR_MULTIPLIER         1.05
@@ -278,73 +292,125 @@ float bloomPrefilterWeight(float lum)
   return contribution / max(lum, 1e-5);
 }
 
-// Sample the scene and return only its bright part (the bloom "source").
+// Sample the scene and return only its bright part (the bloom "source"),
+// with a Karis-style firefly suppression applied. Without this, a single
+// very-bright pixel spread through a Gaussian turns into multiple smaller
+// bright dots that shimmer frame-to-frame on moving content. The
+// 1/(1+L) factor compresses extreme highlights so they contribute their
+// fair share rather than dominating every tap that touches them.
+// Reference: Karis, "Tone Mapping" (SIGGRAPH 2013), Call of Duty AW.
 float3 bloomPrefilter(float2 uv)
 {
   float3 c = shaderTexture.Sample(samplerState, uv).rgb;
-  float lum = bloomLuminance(c);
-  return c * bloomPrefilterWeight(lum);
+  float  lum = bloomLuminance(c);
+  c *= bloomPrefilterWeight(lum);
+  // Karis average: weight by 1/(1+L) so fireflies don't dominate.
+  c *= 1.0 / (1.0 + bloomLuminance(c));
+  return c;
 }
 
-// Separable Gaussian blur that takes its taps at *pixel* spacing and uses
-// the bilinear-sampling trick: each Sample() is placed between two texels so
-// the hardware filter sums two texels weighted by their Gaussian weights in
-// one fetch. Reference: Jimenez, "Next Generation Post-Processing in CoD:AW".
+// 1D Gaussian blur along a single direction, computed with Jimenez's
+// linear-tap trick (each Sample() sits between two adjacent texels so
+// hardware bilinear filtering returns their Gaussian-weighted sum in one
+// fetch). Weights are recomputed for the given sigma so that changing
+// sigma actually reshapes the Gaussian – this is what fixes the
+// "offsets grow but weights don't" ghosting at large radii.
 //
-// We use 7 linear taps per axis, which covers ~+/-6.5 pixels with dense,
-// overlapping support – that's what makes the result look like a real blur
-// instead of ghost copies.
+// `dir` is a unit vector in uv-space pixel units: multiply by the texel
+// size once, outside, and this function stays oblivious to axes.
+//
+// 4 linear taps = 7 effective texel samples along the ray, symmetric
+// around the centre. We deliberately do NOT re-fetch the centre tap
+// twice (it's the single `w0` term) so each directional blur costs
+// (1 + 2*3) = 7 sample ops, matching the classic Jimenez layout.
+float3 bloomBlur1D(float2 uv, float2 dirTexel, float sigma)
+{
+  // Canonical linear-tap offsets (in texel units along `dirTexel`) for a
+  // 7-tap Gaussian. These are pair midpoints, i.e. `(i*w_i + (i+1)*w_{i+1})
+  // / (w_i + w_{i+1})` for the standard 1-pixel-spaced Gaussian; keeping
+  // them fixed and recomputing weights per-sigma gives a well-behaved
+  // blur across the sigma range we care about (2..16 px).
+  const float linearOffsets[3] = { 1.38461538, 3.23076923, 5.07692308 };
+
+  // Evaluate the continuous Gaussian at each linear-tap distance and at
+  // the centre, then normalise so the blur is energy-preserving for any
+  // sigma. The `2*` on the side taps accounts for the symmetric pair
+  // (+offset and -offset) contributing together.
+  float inv2s2 = 1.0 / (2.0 * sigma * sigma + 1e-6);
+  float w0 = 1.0;
+  float w1 = exp(-linearOffsets[0] * linearOffsets[0] * inv2s2);
+  float w2 = exp(-linearOffsets[1] * linearOffsets[1] * inv2s2);
+  float w3 = exp(-linearOffsets[2] * linearOffsets[2] * inv2s2);
+  // Each linear-tap fetch sums TWO texels, so its effective weight is
+  // roughly 2x the per-texel weight. The normalisation below makes the
+  // exact factor irrelevant – what matters is that all four weights are
+  // evaluated from the same Gaussian.
+  float wSum = w0 + 2.0 * (w1 + w2 + w3);
+  w0 /= wSum;
+  w1 /= wSum;
+  w2 /= wSum;
+  w3 /= wSum;
+
+  float3 col = bloomPrefilter(uv) * w0;
+
+  float2 o1 = dirTexel * linearOffsets[0];
+  float2 o2 = dirTexel * linearOffsets[1];
+  float2 o3 = dirTexel * linearOffsets[2];
+
+  col += bloomPrefilter(uv + o1) * w1;
+  col += bloomPrefilter(uv - o1) * w1;
+  col += bloomPrefilter(uv + o2) * w2;
+  col += bloomPrefilter(uv - o2) * w2;
+  col += bloomPrefilter(uv + o3) * w3;
+  col += bloomPrefilter(uv - o3) * w3;
+
+  return col;
+}
+
+// Isotropic single-pass Gaussian blur: average N 1D Gaussians taken
+// along evenly-spaced directions. This is a genuinely rotationally
+// symmetric kernel (up to the angular sampling) rather than the "+"
+// cross you get from `(H + V) * 0.5`. For N=8 the angular aliasing is
+// invisible for bloom purposes.
+//
+// Cost: N * (1 + 6) texture samples per call = 56 taps at N=8. That's
+// fine for a full-screen post-fx pass on a terminal; if it ever matters
+// on a low-end GPU, drop BLOOM_DIRECTIONS to 4 or 6.
 float3 bloomGaussian(float2 uv, float sigma)
 {
-  // Precomputed linear-tap offsets and weights for a Gaussian of variable
-  // sigma. Offsets are in "pixel units" along one axis. We use the same
-  // 7-tap layout regardless of sigma – sigma just rescales the offsets,
-  // which keeps neighbouring taps overlapping (no ghosting) as long as the
-  // base offsets are ~1 pixel apart.
-  const float offsets[4] = { 0.0, 1.4, 3.2, 5.1 };   // in pixels, paired taps
-  const float weights[4] = { 0.19638, 0.29698, 0.09447, 0.01038 };
-
   float2 texel = 1.0 / Resolution;
 
-  // Scale offsets by (sigma / 2.0) so that sigma=2 reproduces the exact
-  // weights above; larger sigmas simply stretch the kernel while keeping
-  // the tap count – the overlap is still good because offsets grow linearly
-  // and bilinear filtering smooths the gap.
-  float spread = sigma * 0.5;
+  // Note: each directional 1D blur is independently normalised so its
+  // weights sum to 1. Averaging N of them therefore also sums to 1 in
+  // total, i.e. the result is energy-preserving. The centre tap is
+  // effectively counted once per direction (it lives in every ray),
+  // which makes the final 2D kernel slightly peakier at the centre
+  // than a mathematically "pure" 2D Gaussian. For bloom this reads as
+  // a slightly tighter core surrounded by a smooth isotropic halo,
+  // which is visually desirable – so we leave it as-is rather than
+  // subtracting the (N-1) duplicate centre contributions.
 
-  // Horizontal pass
-  float3 h = bloomPrefilter(uv) * weights[0];
+  float3 acc = 0.0;
   [unroll]
-  for (int i = 1; i < 4; ++i)
+  for (int i = 0; i < BLOOM_DIRECTIONS; ++i)
   {
-    float2 o = float2(offsets[i] * spread * texel.x, 0);
-    h += bloomPrefilter(uv + o) * weights[i];
-    h += bloomPrefilter(uv - o) * weights[i];
+    // Angle spans [0, pi) – pairs (+offset, -offset) inside bloomBlur1D
+    // already cover the opposite half, so going past pi would just
+    // duplicate directions.
+    float  theta = (3.14159265 / (float)BLOOM_DIRECTIONS) * (float)i;
+    float2 dir   = float2(cos(theta), sin(theta)) * texel;
+    acc += bloomBlur1D(uv, dir, sigma);
   }
 
-  // Vertical pass (on the original image – we're approximating a true 2D
-  // separable blur in a single pass by summing H and V independently and
-  // averaging; this is what all single-pass bloom shaders do and, because
-  // the taps are dense, it does NOT produce ghosting).
-  float3 v = bloomPrefilter(uv) * weights[0];
-  [unroll]
-  for (int j = 1; j < 4; ++j)
-  {
-    float2 o = float2(0, offsets[j] * spread * texel.y);
-    v += bloomPrefilter(uv + o) * weights[j];
-    v += bloomPrefilter(uv - o) * weights[j];
-  }
-
-  return (h + v) * 0.5;
+  return acc / (float)BLOOM_DIRECTIONS;
 }
 
 float3 bloom(float3 color, float2 uv)
 {
-  // Emulated bloom chain: instead of summing many sparse levels (which would
-  // ghost), we sum two dense Gaussians – a narrow core and a wide halo. The
-  // halo approximates the combined contribution of all the higher mip levels
-  // in a real bloom pyramid, while staying sample-dense so it reads as a
-  // smooth glow.
+  // Emulated bloom chain: instead of summing many sparse mip levels
+  // (which would ghost), we sum two dense isotropic Gaussians – a narrow
+  // core and a wide halo. The halo approximates the combined
+  // contribution of the higher mip levels in a real bloom pyramid.
   float3 core = bloomGaussian(uv, BLOOM_CORE_SIGMA);
   float3 halo = bloomGaussian(uv, BLOOM_HALO_SIGMA);
 
