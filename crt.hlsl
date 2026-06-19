@@ -32,8 +32,7 @@ cbuffer PixelShaderSettings : register(b0) {
 #define ENABLE_GRAYSCALE        0
 #define ENABLE_BLACKLEVEL       1
 #define ENABLE_REFRESHLINE      0
-#define ENABLE_SCANLINES        1
-#define ENABLE_PHOSPHOR_DOTS    1   // each terminal pixel is split into vertical sub-dots ("rice grains")
+#define ENABLE_CRT_MASK         1   // horizontal scanlines + vertical phosphor-stripe mask, unified
 #define ENABLE_HALATION_RING    1   // warm inner glow rim around the vignette (tube-wall halation)
 #define ENABLE_TINT             0
 #define ENABLE_GRAIN            0
@@ -93,7 +92,7 @@ DebugOut debug(float4 pos, float2 uv);
 // CRT bulge, 0.8 = pronounced fishbowl. Drives several downstream
 // effects: scanlines bow along the same curvature, the bezel knows how
 // far the curve pushes the corners outward, etc.
-#define CURVE_INTENSITY         0.4
+#define CURVE_INTENSITY         0.15
 
 float2 transformCurve(float2 uv) {
   uv -= 0.5;				// offcenter screen
@@ -232,8 +231,8 @@ float4 bezel(float2 uv)
 #define BLOOM_INTENSITY         3.5    // overall bloom strength
 #define BLOOM_CORE_SIGMA        2.0    // narrow Gaussian sigma, in PIXELS
 #define BLOOM_HALO_SIGMA        8.0    // wide Gaussian sigma, in PIXELS
-#define BLOOM_HALO_WEIGHT       0.6    // how much the wide halo contributes vs. core
-#define BLOOM_DIRECTIONS        8      // 1D-Gaussian rays averaged for isotropy
+#define BLOOM_HALO_WEIGHT       0.8    // how much the wide halo contributes vs. core
+#define BLOOM_DIRECTIONS        16      // 1D-Gaussian rays averaged for isotropy
                                        // (4 = cheaper but slight "X" bias;
                                        //  8 = visually circular; 16 = overkill)
 
@@ -791,114 +790,101 @@ float3 refreshLines(float3 color, float2 uv)
 }
 #endif
 
-#if ENABLE_SCANLINES
-// retro.hlsl
+#if ENABLE_CRT_MASK
+// A unified model of the two physical "grids" that sit on the inside of
+// a real CRT's glass faceplate, producing the classic "bright rice-grain
+// pixel framed by dark hairlines on all four sides" look:
 //
-// Real CRT scanlines are physical horizontal rows of phosphor on the
-// inside of an outward-bulging glass faceplate. They follow the glass
-// curvature exactly – there is no "scanline curvature" knob in real
-// life, the curvature IS the glass curvature. We honour that here by
-// driving the scanline phase from `curveuv.y` (the post-curve coordinate
-// that already encodes the bulge), so the stripes inherit the same bow
-// as the rest of the image automatically. Adjusting CURVE_INTENSITY
-// reshapes the scanlines too – which is the physically correct coupling.
+//   * HORIZONTAL dark hairlines   = scanlines (gap between electron-beam
+//                                    rows of phosphor)
+//   * VERTICAL   dark hairlines   = shadow mask / aperture grille columns
+//                                    (gap between phosphor stripes of a
+//                                    single colour)
 //
-// Settings:
-//   SCANLINE_DARKNESS    depth of the dark trough between bright rows.
-//                        0.0 -> rows blend into solid colour (effect off)
-//                        0.5 -> classic 50/50 modulation (subtle)
-//                        0.7 -> default, clearly visible stripes
-//                        1.0 -> rows go to full black between stripes
-//   SCANLINE_THICKNESS   shape of the bright row's vertical profile.
-//                        Implemented as the exponent on sin^2; the
-//                        identity exponent is 1.0.
-//                        0.5 -> very fat rows, thin dark gap
-//                        1.0 -> default sin^2 profile
-//                        2.0 -> thinner bright rows on a wider dark bg
-//                        Use this knob to adjust the bright/dark RATIO
-//                        without changing how dark the dark part is.
-#define SCANLINE_DARKNESS    0.4
-#define SCANLINE_THICKNESS   0.8
+// In a close-up photo of a CRT you can count them: both families are
+// evenly spaced, both are continuous (each line runs across the whole
+// glass), and their intersection leaves the characteristic "bright
+// grain surrounded by a black box" tile.
+//
+// We model the whole thing as a single cheap per-pixel function:
+//
+//   1. Work in CURVE-SPACE uv (the output of transformCurve) so the
+//      hairlines bow along the glass curvature, just like a printed
+//      phosphor pattern on a physically curved faceplate.
+//   2. Turn "N physical pixels per grid line" into a curve-space
+//      period by dividing by Resolution.x / Resolution.y. This gives
+//      a pixel-density-stable mask: fatter "grains" at low DPI, finer
+//      grid at high DPI, both with the same *proportion* of bright to
+//      dark.
+//   3. For each axis compute the distance-to-nearest grid line, AA it
+//      with smoothstep, and combine the two axes with max() so a
+//      pixel is dark if it's close to EITHER a horizontal OR a
+//      vertical line (i.e. the dark region is the UNION of the two
+//      line families, not their intersection).
+//
+// Settings – every knob does exactly one thing:
+//
+//   MASK_ROW_PITCH    Distance between horizontal dark hairlines, in
+//                     physical PIXELS. Controls how tall each bright
+//                     grain is. Typical: 2..5 pixels.
+//   MASK_COL_PITCH    Distance between vertical   dark hairlines, in
+//                     physical PIXELS. Controls how wide each bright
+//                     grain is. Typical: 2..4 pixels. If you want the
+//                     famous Trinitron look (vertical stripes, no
+//                     horizontal subdivision within a row) set this
+//                     to the same value as MASK_ROW_PITCH.
+//   MASK_LINE_WIDTH   Thickness of every dark hairline, in physical
+//                     PIXELS. 0 = no mask, 1 = classic hairline,
+//                     2..3 = thick grid, clearly visible at distance.
+//   MASK_DARKNESS     How dark the hairlines are. 0 = invisible,
+//                     0.5 = subtle grid, 0.8 = default (obvious),
+//                     1.0 = hairlines are pure black.
+#define MASK_ROW_PITCH          4.0
+#define MASK_COL_PITCH          4.0
+#define MASK_LINE_WIDTH         2.5
+#define MASK_DARKNESS           0.5
 
-// Compute the modulation multiplier for a given vertical phase `y` in uv
-// units, where `period` is the height of one bright+dark cycle (also in
-// uv units). sin^2 gives the smooth bright-row-with-soft-edges profile;
-// raising it to SCANLINE_THICKNESS reshapes how thick the bright row is
-// vs. the dark gap, without changing the trough depth.
-float scanlineIntensity(float y, float period)
+// Distance-to-grid mask. Returns a multiplier in [1 - MASK_DARKNESS, 1]:
+//   1.0                    -> bright centre of a grain
+//   1 - MASK_DARKNESS      -> right on a hairline
+// `uv` is curve-space uv so the grid follows the glass bulge.
+float crtMask(float2 uv)
 {
-  float s = sin(3.14159265 * y / max(period, 1e-5));
-  s = s * s;                                    // sin^2 in [0,1]
-  s = pow(saturate(s), SCANLINE_THICKNESS);     // reshape thickness
-  return lerp(1.0 - SCANLINE_DARKNESS, 1.0, s);
-}
+  // Convert the pixel-count pitches into curve-space uv distances.
+  // Guarded against degenerate resolutions.
+  float2 res    = max(Resolution, float2(1.0, 1.0));
+  float  periodY = MASK_ROW_PITCH / res.y;   // uv height per horizontal cycle
+  float  periodX = MASK_COL_PITCH / res.x;   // uv width  per vertical   cycle
 
-// Curve-aware scanlines. `uv` is curve-space uv (the output of
-// `transformCurve`), so the scanline phase already inherits the glass
-// bulge: a row of constant phase appears in the viewport as the same
-// arc the glass curvature produces, which is exactly how real CRT rows
-// look on a real curved tube.
-//
-// Period is expressed as "one row per `Scale` physical pixels" so the
-// stripes match the terminal's cell grid regardless of window size.
-float3 scanlines(float3 color, float2 uv)
-{
-  float period = Scale / max(Resolution.y, 1.0);
-  float wave   = scanlineIntensity(uv.y, period);
-  return color * wave;
-}
-// end - retro.hlsl
-#endif
+  // Phase inside one horizontal / vertical cycle, in [0,1).
+  float fy = frac(uv.y / max(periodY, 1e-6));
+  float fx = frac(uv.x / max(periodX, 1e-6));
 
-#if ENABLE_PHOSPHOR_DOTS
-// Per-cell vertical sub-grain mask. Looking at any close-up CRT photo,
-// each terminal pixel is not a single solid block – it's a vertical
-// stack of 2-3 elongated bright "rice grains" separated by thin dark
-// horizontal hairlines, which is the visible edge of the shadow mask /
-// aperture grille on the inside of the glass.
-//
-// We model this with one cheap arithmetic per pixel:
-//   * compute the cell-local vertical coordinate (frac of pos.y / Scale)
-//   * subdivide it into PHOSPHOR_SUBROWS bands
-//   * darken the borders between bands by PHOSPHOR_DARKEN, with a soft
-//     ramp of width PHOSPHOR_GAP so the hairline is anti-aliased rather
-//     than a hard 1-pixel line
-//
-// Driven from SV_POSITION (`pos.xy`) so the grain pattern is locked to
-// physical pixels and stays put when the curve / bezel / padding remaps
-// move things around – exactly like a real shadow mask printed on the
-// glass.
-//
-//   PHOSPHOR_SUBROWS    number of vertical grains per terminal cell.
-//                       2 -> classic 2-grain look (slot mask)
-//                       3 -> thinner, more "dotty" feel (shadow mask)
-//                       4 -> very fine, only readable on big text
-//   PHOSPHOR_GAP        fraction of each sub-row that is the dark gap
-//                       between grains. 0 disables, 0.25 is a clear
-//                       hairline, 0.5 makes each grain half-dark.
-//   PHOSPHOR_DARKEN     how much darker the gap is (0 invisible,
-//                       1 pure black). 0.6 reads as "obvious mask".
-#define PHOSPHOR_SUBROWS        2
-#define PHOSPHOR_GAP            0.4
-#define PHOSPHOR_DARKEN         0.55
+  // Distance (in cycle units, [0, 0.5]) to the nearest line of each
+  // family. Lines sit at phase 0, so min(f, 1-f) gives the wrap-around
+  // distance to the closest one.
+  float dy = min(fy, 1.0 - fy);
+  float dx = min(fx, 1.0 - fx);
 
-float phosphorDots(float2 pos)
-{
-  // Local Y inside one terminal cell, in [0,1).
-  float fy = frac(pos.y / max(Scale, 1e-5));
+  // Half-width of a hairline, expressed as a fraction of its own cycle.
+  // A line of thickness W pixels covers W / PITCH of the cycle, so its
+  // half-width is W / PITCH / 2.
+  float halfWy = MASK_LINE_WIDTH / max(MASK_ROW_PITCH, 1e-5) * 0.5;
+  float halfWx = MASK_LINE_WIDTH / max(MASK_COL_PITCH, 1e-5) * 0.5;
 
-  // Position inside one sub-row, in [0,1). With PHOSPHOR_SUBROWS = 2
-  // each terminal row gets split into top and bottom grains.
-  float sy = frac(fy * (float)PHOSPHOR_SUBROWS);
+  // Soft anti-aliased indicator: 1 when right on the line, 0 outside.
+  float onRow = 1.0 - smoothstep(0.0, halfWy, dy);
+  float onCol = 1.0 - smoothstep(0.0, halfWx, dx);
 
-  // Distance from the nearest sub-row boundary, in [0, 0.5].
-  float d = min(sy, 1.0 - sy);
+  // Union of the two line families – a pixel is "dark" if it is on
+  // EITHER a horizontal or a vertical hairline. At the crossings the
+  // max just caps at 1, which is what we want (a crossing is not extra
+  // dark, it's the same black as a single line).
+  // NOTE: don't call this `line` – that's a reserved HLSL primitive
+  // keyword (geometry-shader `line` / `lineadj` input topology).
+  float onLine = max(onRow, onCol);
 
-  // 1 inside the gap, 0 fully on a grain. The gap occupies the outer
-  // PHOSPHOR_GAP fraction of each sub-row, smoothstepped for AA.
-  float gap = 1.0 - smoothstep(0.0, PHOSPHOR_GAP * 0.5, d);
-
-  return 1.0 - gap * PHOSPHOR_DARKEN;
+  return 1.0 - onLine * MASK_DARKNESS;
 }
 #endif
 
@@ -953,7 +939,7 @@ float phosphorDots(float2 pos)
 //                    stays pixel-perfect even with high RADIAL.
 //   CHROMA_CONV_R/G/B : constant per-channel pixel offsets. G=(0,0)
 //                    is the reference; R and B fringe symmetrically.
-#define CHROMA_RADIAL           2.5
+#define CHROMA_RADIAL           3.0
 #define CHROMA_FALLOFF          1.0
 #define CHROMA_CENTER_DEAD      0.2
 #define CHROMA_CONV_R           float2( 0.4,  0.2)
@@ -1088,9 +1074,9 @@ float3 grain(float3 color, float2 uv)
 //                        <1  -> fast start, gentle tail (darkens quickly
 //                               away from the ellipse and then holds).
 //                      Typical useful range: 0.4 .. 4.0.
-#define VIGNETTE_START          0.2
+#define VIGNETTE_START          0.1
 #define VIGNETTE_END            1.6
-#define VIGNETTE_INTENSITY      0.2
+#define VIGNETTE_INTENSITY      0.1
 #define VIGNETTE_CURVE          8
 
 #if ENABLE_HALATION_RING
@@ -1105,7 +1091,7 @@ float3 grain(float3 color, float2 uv)
 //                      reads "CRT"; bluish white reads "monitor".
 //   HALATION_STRENGTH  peak additive intensity at the ring's centre.
 #define HALATION_COLOR          float3(0.9, 0.45, 0.20)
-#define HALATION_STRENGTH       0.02
+#define HALATION_STRENGTH       0.04
 #endif
 
 // Returns the vignette'd colour (rgb) AND an updated alpha (a). Alpha is
@@ -1198,7 +1184,7 @@ float4 vignette(float4 color, float2 uv)
 // Typical EXPOSURE range: 1.0 .. 1.8. Past that you're in "overdrive"
 // territory and you'll see the tonemap desaturate highlights (which is
 // physically correct, but can make white text look creamy).
-#define BRIGHTNESS_EXPOSURE     1.5
+#define BRIGHTNESS_EXPOSURE     1.2
 #define BRIGHTNESS_LIFT         0.02
 
 float3 brightness(float3 color)
@@ -1436,21 +1422,15 @@ float4 main(PSInput pin) : SV_TARGET {
   color.rgb = refreshLines(color.rgb, curveuv);
   #endif
   
-  #if ENABLE_SCANLINES
-  // Scanlines driven from CURVE-SPACE uv so the stripes ride the glass
-  // bulge automatically – on a real CRT the rows ARE on the curved
-  // faceplate, there is no separate "scanline curvature" to tune. Pitch
-  // is one row per `Scale` physical pixels.
-  color.rgb = scanlines(color.rgb, curveuv);
-  #endif
-
-  #if ENABLE_PHOSPHOR_DOTS
-  // Vertical sub-grain mask inside every terminal cell – the visible
-  // edge of the shadow mask / aperture grille. Combined with scanlines
-  // above, every pixel ends up framed by dark hairlines on top, bottom,
-  // and at every grain boundary inside, reproducing the "rice grain in
-  // a black box" look of a real CRT close-up.
-  color.rgb *= phosphorDots(pos.xy);
+  #if ENABLE_CRT_MASK
+  // Unified scanline + phosphor-stripe mask. Driven from CURVE-SPACE uv
+  // so both the horizontal and vertical hairlines ride the glass bulge
+  // automatically. Grid pitch is in PHYSICAL PIXELS (not terminal
+  // cells), so every terminal pixel ends up framed by a few dark
+  // hairlines on all four sides – the classic CRT "rice grain in a
+  // black box" look. Tune MASK_ROW_PITCH / MASK_COL_PITCH for grain
+  // size; MASK_LINE_WIDTH / MASK_DARKNESS for line prominence.
+  color.rgb *= crtMask(pin.uv);
   #endif
   
   #if ENABLE_TINT
