@@ -169,7 +169,7 @@ float2 transformCurve(float2 uv) {
 //   12  -> very subtle rounding
 //   24  -> noticeably round (default, "consumer monitor")
 //   60  -> very round, almost porthole
-#define FRAME_GLASS_RADIUS_PX   12.0
+#define FRAME_GLASS_RADIUS_PX   4.0
 
 // AA softening width for the glass-rim mask (`inScreen`), in pixels.
 // 1.0 = single-pixel antialias band; raise for a softer rim glow.
@@ -270,6 +270,65 @@ float2 transformCurve(float2 uv) {
 #define FRAME_REFLECTION_GAIN   0.6
 
 // === Glass-side parameters ===
+
+// Inner vignette band INSIDE the glass that fades from full brightness
+// in the centre down to FRAME_INNER_VIGNETTE_FLOOR right at the rim.
+// Driven from the SAME rounded-rect SDF (distPixels) as the inScreen
+// mask and the black ring on the plastic side, so the glass-edge
+// dimming, the black ring, and the plastic ramp share one continuous
+// curve. THIS is what makes cool-retro-term's glass→ring→plastic
+// transition look like a single seam instead of three abrupt stages.
+//
+// IMPORTANT: applied BEFORE tonemap (in main()), in HDR working space.
+// If we applied it after tonemap, a pixel already at 0.95 would drop
+// to 0.95*FLOOR and could never recover by raising EXPOSURE – the
+// downstream chain has nothing left to brighten. Doing it pre-tonemap
+// means a pixel sitting at HDR luminance 5.0 with FLOOR=0.5 becomes
+// 2.5 and STILL gets compressed to ~0.95 by the knee – so headroom is
+// preserved at the rim and only normal-brightness pixels there get
+// dimmed.
+//
+//   FRAME_INNER_VIGNETTE_PX     Width of the dimming band, in PIXELS,
+//                                measured INSIDE the glass from the
+//                                rim. The dimming ramps from FLOOR
+//                                at distPixels=0 up to 1 at
+//                                distPixels=-PX (deeper than that the
+//                                glass is full-bright).
+//                                  0   -> off (no inner vignette)
+//                                  40  -> tight band right at rim
+//                                  100 -> default (clearly visible)
+//                                  200 -> nearly half the glass dims
+//   FRAME_INNER_VIGNETTE_FLOOR  Brightness multiplier at the rim.
+//                                  1.0 -> no dimming (off)
+//                                  0.5 -> default (rim at half brightness)
+//                                  0.2 -> rim almost meets the black ring
+//                                  0.0 -> rim fully black, "fused" with the ring
+//   FRAME_INNER_VIGNETTE_CURVE  Power applied to the smoothstep ramp.
+//                                Reshapes how the dimming distributes
+//                                over the band:
+//                                  0.5 -> dims fast near the rim, holds
+//                                          bright deeper (concave / banded
+//                                          look – sharp glass interior,
+//                                          quick fade-to-dark at edge)
+//                                  1.0 -> plain smoothstep (default)
+//                                  2.0 -> dims slowly, then plunges
+//                                          (convex – most of the band is
+//                                          near full bright, dark only
+//                                          right next to the rim)
+//                                  4.0 -> very pronounced "edge only" dip
+//   FRAME_INNER_VIGNETTE_BANDS  Number of soft bands inside the dimming
+//                                ramp. 0 = smooth (default), 3..6 = a
+//                                visible "phosphor halo ring" pattern
+//                                (the dim region is sliced into rings
+//                                that sub-step in brightness like the
+//                                old CRT halation cones). Bands are
+//                                soft-stepped, not hard, so they read
+//                                as concentric arcs rather than aliased
+//                                contours.
+#define FRAME_INNER_VIGNETTE_PX     100.0
+#define FRAME_INNER_VIGNETTE_FLOOR  0.5
+#define FRAME_INNER_VIGNETTE_CURVE  1.6
+#define FRAME_INNER_VIGNETTE_BANDS  0
 
 // Ambient light scalar for the parabolic glass dome. cool-retro-term
 // composites the dome onto the terminal at a SMALL alpha (~0.3 *
@@ -505,8 +564,65 @@ float3 frameCompose(float3 screenColor, float2 coords)
   // inScreen handles the rim antialias automatically, so the seam
   // between the two materials is a soft 1-px gradient with no hard
   // line.
+  //
+  // The INNER VIGNETTE that dims the glass interior near the rim is
+  // applied UPSTREAM of this stage, in main(), BEFORE tonemap. That
+  // way the dimming happens in HDR space where bright pixels still
+  // have headroom – a value of 5.0 dimmed to 2.5 still tonemaps
+  // close to white, so EXPOSURE keeps working at the rim. If we
+  // multiplied here (post-tonemap), bright text near the rim would
+  // be permanently capped below 1.0.
   float3 glassPixel = screenColor + glassLift;
   return lerp(frameTint, glassPixel, inScreen);
+}
+
+// Inner-glass vignette helper. Returns a multiplier in
+// [FRAME_INNER_VIGNETTE_FLOOR, 1.0] that should be applied to the
+// terminal colour BEFORE tonemap. Outside the glass (distPixels >= 0)
+// the multiplier is 1.0 so the plastic side is untouched – frameCompose
+// handles plastic shading independently.
+//
+// Uses the SAME signed distance as frameCompose so the dimming, the
+// pure-black ring, and the plastic ramp share one curve.
+float frameInnerVignette(float2 coords)
+{
+  float distPixels = frameRoundedRectSdfPixels(
+      coords, float2(0.0, 0.0), float2(1.0, 1.0), FRAME_GLASS_RADIUS_PX);
+
+  // Inside the glass, distPixels < 0; -distPixels in [0, ∞) measures
+  // how far we are FROM the rim. Outside the glass we early-out so the
+  // helper stays a no-op for plastic pixels.
+  if (distPixels >= 0.0) return 1.0;
+
+  // Linear progression across the band: 0 at the rim, 1 once we're
+  // PX deeper than the rim. saturate handles "deep inside the glass".
+  float u = saturate(-distPixels / max(FRAME_INNER_VIGNETTE_PX, 1e-5));
+
+  // Reshape with smoothstep first (cubic ease) and then a power so the
+  // dimming is genuinely curved. CURVE > 1 -> dim only near the rim
+  // (most of the glass stays bright); CURVE < 1 -> dim across most of
+  // the band, only the deepest interior is full bright.
+  float t = smoothstep(0.0, 1.0, u);
+  t = pow(t, FRAME_INNER_VIGNETTE_CURVE);
+
+  // Optional banded reshape: chop the [0,1] range into N+1 soft steps
+  // that read as concentric arcs in the dim region. Each step is
+  // ramped with smoothstep so transitions stay anti-aliased. When
+  // BANDS=0 the chain compiles to identity and t passes through.
+  #if FRAME_INNER_VIGNETTE_BANDS > 0
+  {
+    float N  = (float)FRAME_INNER_VIGNETTE_BANDS;
+    float ts = t * N;                  // step index in [0, N]
+    float si = floor(ts);              // base step
+    float sf = ts - si;                // fractional in step
+    // Ramp each step's fractional part smoothly so the seams are soft.
+    // f(0)=0, f(1)=1, smooth between.
+    float sfSmooth = smoothstep(0.0, 1.0, sf);
+    t = (si + sfSmooth) / N;
+  }
+  #endif
+
+  return lerp(FRAME_INNER_VIGNETTE_FLOOR, 1.0, t);
 }
 #endif
 
@@ -1492,7 +1608,7 @@ float4 vignette(float4 color, float2 uv)
 // Typical EXPOSURE range: 1.0 .. 1.8. Past that you're in "overdrive"
 // territory and you'll see the tonemap desaturate highlights (which is
 // physically correct, but can make white text look creamy).
-#define BRIGHTNESS_EXPOSURE     1.2
+#define BRIGHTNESS_EXPOSURE     3.5
 #define BRIGHTNESS_LIFT         0.02
 
 float3 brightness(float3 color)
@@ -1518,47 +1634,50 @@ float3 brightness(float3 color)
 // additive refresh line etc.). This function is where all of that over-
 // bright energy is folded back in a visually pleasing way.
 //
-// Curve: Reinhard-with-renormalisation,
-//     f(x) = x * (1 + k) / (1 + x * k)
-// properties:
-//   * f(0)   = 0             blacks stay black
-//   * f(1)   = 1             the legal range is untouched (no mid-tone dim)
-//   * f'(0)  = 1 + k         slight boost near zero (effectively free extra
-//                            contrast in shadows)
-//   * f(∞)   = 1 + 1/k       asymptote: larger k = sharper knee, smaller k
-//                            = gentler roll that saturates slowly
+// HUE-PRESERVING REINHARD. We compress the colour's NORM (= max RGB
+// channel), not each channel independently. Per-channel Reinhard
+// asymptotes every channel to the same upper bound, so a saturated
+// `(0, 5, 5)` cyan with EXPOSURE=2 gets pushed to `(0, ~0.83, ~0.83)`
+// and then on to `(0, ~1, ~1)` – which is fine – but a still brighter
+// `(0, 10, 10)` keeps creeping closer to white as both channels chase
+// the asymptote, instead of staying cyan. The user-visible symptom is
+// "I cranked exposure and my colours desaturated to white".
 //
-//   TONEMAP_ROLLOFF  strength of the highlight knee. 0 = hard clip (just
-//                    saturate), 0.25 = a gentle film-ish shoulder, 1.0 =
-//                    very obvious compression that desaturates whites.
+// Norm-based tone mapping fixes this:
+//   m         = max(R, G, B)         the channel that would clip first
+//   m'        = reinhard(m)          how bright the pixel "should" end up
+//   colorOut  = colorIn * (m' / m)   rescale all channels by the same gain
 //
-// Applied per-channel. Applying per-channel rather than on luminance keeps
-// the code tiny and, for mostly-saturated terminal colours, looks the
-// same; it does cause slight hue shifts on very bright mixed colours,
-// which for a CRT aesthetic actually reads as "phosphor saturation" and
-// is usually welcome.
+// All channels share one scaling factor, so chromaticity (R:G:B) is
+// untouched. Saturated colours stay saturated; doubling exposure
+// doubles brightness until the knee, then approaches a stable
+// peak-luminance ceiling instead of desaturating toward white.
+//
+//   TONEMAP_ROLLOFF  strength of the highlight knee. 0 = hard clip
+//                    (max-channel saturate, sharp), 0.25 = a gentle
+//                    film-ish shoulder (default), 1.0 = very obvious
+//                    compression where the brightest things plateau
+//                    well below white.
 #define TONEMAP_ROLLOFF         0.25
 
 float3 tonemap(float3 color)
 {
-  // Guard against negative values arriving from any additive stage with a
-  // negative contribution (e.g. a refresh-line tint computed below 0); the
-  // Reinhard formula below is monotonic on [0, ∞) but we want clean behaviour
-  // on the whole input range.
+  // Guard against negative values arriving from any additive stage
+  // with a negative contribution (e.g. a refresh-line tint computed
+  // below 0). Below the formula is monotonic on [0, ∞) but we want
+  // clean behaviour on the whole input range.
   color = max(color, 0.0);
 
-  // Reinhard knee. When TONEMAP_ROLLOFF == 0 this degenerates to the
-  // identity (color * 1 / 1), so we can apply it unconditionally – the
-  // compiler will fold the constant expression and, for rolloff == 0,
-  // the only effective clamp left is the saturate() below. We write it
-  // as a runtime expression rather than `#if TONEMAP_ROLLOFF > 0` because
-  // HLSL's preprocessor only supports integer constant expressions.
-  color = color * (1.0 + TONEMAP_ROLLOFF) / (1.0 + color * TONEMAP_ROLLOFF);
+  // m = the channel that would clip first. Adding 1e-5 guards both
+  // the divide and the case where every channel is exactly 0.
+  float m = max(max(color.r, color.g), color.b);
+  float mPrime = m * (1.0 + TONEMAP_ROLLOFF) / (1.0 + m * TONEMAP_ROLLOFF);
 
-  // Final safety clamp – after the roll-off the values are already within
-  // [0, 1 + 1/k] for k>0, but saturate() here makes the contract with the
-  // framebuffer explicit and also handles the TONEMAP_ROLLOFF == 0 case.
-  return saturate(color);
+  // Single shared gain – preserves R:G:B ratios = preserves hue and
+  // saturation. saturate() at the end is a contract clamp (the formula
+  // already produces m' ∈ [0, 1+1/k] but mPrime/m can introduce ~ULP
+  // overshoot for huge inputs; saturate makes the framebuffer happy).
+  return saturate(color * (mPrime / max(m, 1e-5)));
 }
 #endif
 
@@ -1647,7 +1766,13 @@ float4 main(PSInput pin) : SV_TARGET {
     if (uv.x < -bandUV || uv.y < -bandUV ||
         uv.x >  1.0 + bandUV || uv.y >  1.0 + bandUV) {
       // Pure plastic; screen contribution is masked out by inScreen=0.
-      return float4(frameCompose(float3(0.0, 0.0, 0.0), frameCoords), 1.0);
+      // Run the same final pipeline (frameCompose -> tonemap) so this
+      // path is exactly equivalent to the slow path with screenColor=0.
+      float3 plastic = frameCompose(float3(0.0, 0.0, 0.0), frameCoords);
+      #if ENABLE_TONEMAP
+      plastic = tonemap(plastic);
+      #endif
+      return float4(plastic, 1.0);
     }
   }
   #else
@@ -1781,25 +1906,45 @@ float4 main(PSInput pin) : SV_TARGET {
   color = vignette(color, glassuv);
   #endif
 
-  #if ENABLE_TONEMAP
-  // The one and only place in the chain that maps back into [0,1]. Every
-  // earlier stage preserves over-bright energy; here we compress it with
-  // a gentle Reinhard knee so exposure > 1, bloom halation and additive
-  // effects like refreshLines turn into smooth highlights rather than
-  // hard-clipped plateaus.
-  color.rgb = tonemap(color.rgb);
+  #if ENABLE_BEZEL
+  // Inner-glass vignette, applied in HDR working space so bright text
+  // near the rim retains headroom for the final tonemap. Multiplicative
+  // dim of the glass interior driven by the rounded-rect SDF.
+  color.rgb *= frameInnerVignette(frameCoords);
   #endif
 
   #if ENABLE_BEZEL
-  // Final cool-retro-term-style frame composition. Replaces the old hard
-  // if-out-of-rect early return with a soft inScreen-driven mix between
-  // the post-processed glass colour and the plastic bezel. Inside the
-  // glass: returns screenColor + parabolic dome lift. On the rim: 1-px
-  // antialias band lerps glass → plastic. Outside: pure plastic shaded
-  // with the asymmetric directional bevel + deep-black seam smoothstep.
-  // `frameCoords` was captured right after the bezel rescale, so [0,1]
-  // is the glass aperture and anywhere outside is plastic.
+  // Frame composition (plastic shading + soft mix with the glass) is
+  // done HERE, BEFORE tonemap. Reasoning: the whole image – glass
+  // emission, plastic reflectance, deep-black seam, screen-bias rim
+  // glow – is one virtual scene in linear-light HDR space. The
+  // monitor tonemap that follows is the SINGLE display adaptation
+  // step, applied to the composited scene as a whole. If we did
+  // frameCompose post-tonemap (as before), bright text in the
+  // 1-pixel AA rim would already have been squashed to [0,1] and
+  // would lerp against plastic in display-encoded space – not a
+  // physical alpha blend, just a perceptual one – and any HDR
+  // headroom that EXPOSURE > 1 deposited into glass highlights
+  // would be permanently lost at the rim.
+  //
+  // frameCompose lerps:
+  //   plastic_LDR (FRAME_COLOR ~0.16, reflectance is physically
+  //                bounded so HDR doesn't matter for it)
+  //   glass_HDR   (post-fx terminal colour, may be > 1.0)
+  // in linear HDR space. inScreen=1 deep inside glass returns the
+  // raw HDR glass; inScreen=0 returns plastic; the 1-px rim band
+  // does a real alpha blend between them.
   color.rgb = frameCompose(color.rgb, frameCoords);
+  #endif
+
+  #if ENABLE_TONEMAP
+  // The single, final display-end mapping from unbounded linear-light
+  // HDR back into the [0,1] range. Applied to the composited virtual
+  // scene (glass + plastic) as a whole, exactly once, last. This is
+  // the MONITOR's tonemap, not part of the CRT simulation – the CRT's
+  // own non-linearity (phosphor response, gamma) is baked into the
+  // upstream stages.
+  color.rgb = tonemap(color.rgb);
   #endif
 
   return color;
