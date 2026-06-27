@@ -24,7 +24,8 @@ cbuffer PixelShaderSettings : register(b0) {
 
 // Shader Options
 #define ENABLE_CURVE            1
-#define ENABLE_BEZEL            1
+#define ENABLE_BEZEL            1   // plastic shell around the glass: directional bevel, screen-bias tint, rim reflection, deep-black seam, matte noise
+#define ENABLE_GLASS            1   // glass faceplate effects: ambient dome lift, ultra-low-frequency screen haze, inner-rim vignette
 #define ENABLE_CHROMA           1   // radial chromatic aberration + fixed RGB convergence offsets
 #define ENABLE_BLOOM            1
 #define ENABLE_PHOSPHOR_VEIL    1   // extra ultra-wide low-threshold bloom ("phosphor haze")
@@ -39,6 +40,135 @@ cbuffer PixelShaderSettings : register(b0) {
 #define ENABLE_VIGNETTE         1
 #define ENABLE_BRIGHTNESS       1
 #define ENABLE_TONEMAP          1
+
+// =====================================================================
+// PARAMETER MAP — quick reference for tuning, top to bottom
+// =====================================================================
+//
+// All knobs are #define'd next to the feature that consumes them. This
+// map tells you WHICH feature each knob lives near and sketches the
+// physical CRT layout from the OUTERMOST layer (viewport edge) INWARD
+// to the glowing terminal pixels.
+//
+// Naming convention:
+//   <REGION>_<PROPERTY>     all caps, single underscore between words.
+//   <REGION>                where in the CRT the parameter lives.
+//   <PROPERTY>              what aspect of that region it controls.
+//   …_PX                    distance / size in PHYSICAL PIXELS
+//                            (resolution-independent).
+//   …_GAIN / _STRENGTH      strength of an additive contribution.
+//   …_COLOR                 base RGB (linear).
+//
+// Region prefixes (outer → inner):
+//   BEZEL_*       plastic shell of the simulated CRT box
+//   GLASS_*       glass faceplate (curvature, rim, surface effects)
+//   CHROMA_*      lens / phosphor convergence error
+//   BLOOM_/VEIL_  light leaking from the gun + faceplate haze
+//   GRAIN_/MASK_  sensor grit + shadow-mask grid on the picture
+//   VIGNETTE_     elliptic darkening inside the glass
+//   BRIGHTNESS_/  electron-gun drive (front-panel knobs)
+//   TONEMAP_      monitor display adaptation (very last step)
+//
+// ──────────────────────────────────────────────────────────────────────
+//   CROSS-SECTION  (left to right = outside → centre, all sizes in PX)
+// ──────────────────────────────────────────────────────────────────────
+//
+//   |←──────────── BEZEL_OUTER_PX ────────────→|       (per side)
+//   ┌───────────────────────────────────────────┬──────────────────┐
+//   │              plastic shading              │    glass         │
+//   │  full plastic │  seam ramp  │ black ring  │← rim ─→ ...      │
+//   │     (rest)    │ BEZEL_SEAM  │ BEZEL_BLACK │   AA              │
+//   │               │   _PX       │  _RING_PX   │ GLASS_EDGE_SOFT  │
+//   │               │             │             │   _PX            │
+//   └───────────────────────────────────────────┴──────────────────┘
+//   ↑viewport edge                              ↑glass aperture
+//   (rounded corners use GLASS_RADIUS_PX)
+//
+//   Once inside the glass, walking further toward the centre:
+//
+//   ┌────────────────────────────────────────────────────────────┐
+//   │ inner-rim  │      full-bright glass       │ inner-rim      │
+//   │  vignette  │     (post-fx terminal)       │  vignette      │
+//   │ GLASS_     │                              │ GLASS_         │
+//   │ VIGNETTE_  │     ┌────────────────┐       │ VIGNETTE_      │
+//   │ PX         │     │  text gutter   │       │ PX             │
+//   │ (FLOOR=    │     │ SCREEN_PADDING │       │                │
+//   │  rim mult.)│     │  (uv units)    │       │                │
+//   │            │     │                │       │                │
+//   │            │     │   text...      │       │                │
+//   │            │     │                │       │                │
+//   │            │     └────────────────┘       │                │
+//   └────────────────────────────────────────────────────────────┘
+//
+// All bezel/glass distances above are PIXEL units except SCREEN_PADDING
+// (a uv ratio). Plastic thickness is equal on all four sides because
+// BEZEL_OUTER_PX is an absolute pixel count, not a uv ratio.
+//
+// CONSTRAINT: BEZEL_BLACK_RING_PX + BEZEL_SEAM_PX must be < BEZEL_OUTER_PX,
+// or the seam ramp consumes the whole plastic strip and you stop seeing
+// the directional bevel. With defaults (10 + 30 = 40, 100) you have 60 px
+// of "full plastic" left.
+//
+// ──────────────────────────────────────────────────────────────────────
+//   PARAMETERS BY REGION  (file-search anchors)
+// ──────────────────────────────────────────────────────────────────────
+//
+//   GLOBAL / LAYOUT
+//     SCREEN_PADDING               background gutter inside glass (uv)
+//     CURVE_INTENSITY              barrel-distortion strength
+//
+//   BEZEL  (plastic shell)
+//     BEZEL_OUTER_PX               plastic thickness per side, pixels
+//     BEZEL_CURVE_COMP             curve-bulge compensation (paired
+//                                  with CURVE_INTENSITY; advanced)
+//     BEZEL_COLOR                  base plastic colour
+//     BEZEL_DIRECTIONAL_GAIN       "light from above" bevel strength
+//     BEZEL_NOISE_STRENGTH         matte-finish micro speckle
+//     BEZEL_BIAS_GAIN              screen-content tint on plastic
+//     BEZEL_REFLECTION_PX          rim-glow falloff distance (px)
+//     BEZEL_REFLECTION_GAIN        rim-glow strength
+//     BEZEL_BLACK_RING_PX          deep-black ring width at the seam (px)
+//     BEZEL_SEAM_PX                ramp-out width past the ring (px)
+//
+//   GLASS  (faceplate)
+//     GLASS_RADIUS_PX              corner rounding of the glass aperture
+//     GLASS_EDGE_SOFT_PX           rim AA softening (px)
+//     GLASS_DOME_GAIN              parabolic curved-faceplate ambient
+//     GLASS_HAZE_GAIN              ultra-low-frequency content bloom
+//     GLASS_HAZE_DOME              haze-dome shape exponent
+//     GLASS_VIGNETTE_PX            inner-rim dimming band width (px)
+//     GLASS_VIGNETTE_FLOOR         brightness multiplier at the rim
+//     GLASS_VIGNETTE_CURVE         shape of the inner-rim ramp
+//     GLASS_VIGNETTE_BANDS         optional concentric-ring sub-stepping
+//
+//   PICTURE-SIDE  (gun / phosphor / camera-on-CRT artefacts)
+//     BRIGHTNESS_EXPOSURE          electron-gun drive
+//     BRIGHTNESS_LIFT              shadow lift
+//     CHROMA_RADIAL                chromatic aberration peak (px)
+//     CHROMA_FALLOFF / CENTER_DEAD shape of the radial CA
+//     CHROMA_CONV_R / G / B        per-channel convergence offsets
+//     BLOOM_THRESHOLD              prefilter cut for highlight bloom
+//     BLOOM_SOFT_KNEE              prefilter softness
+//     BLOOM_INTENSITY              overall bloom strength
+//     BLOOM_CORE_SIGMA             narrow gaussian sigma (px)
+//     BLOOM_HALO_SIGMA             wide gaussian sigma (px)
+//     BLOOM_HALO_WEIGHT            halo vs core balance
+//     BLOOM_DIRECTIONS             isotropy budget
+//     VEIL_SIGMA                   phosphor-haze sigma (px)
+//     VEIL_WEIGHT                  phosphor-haze strength
+//     VEIL_DIRECTIONS              veil isotropy budget
+//     BLUR_MULTIPLIER / STRENGTH / OFFSET    soft uniform smear
+//     BLACKLEVEL_FLOOR             black is never pure black
+//     REFRESHLINE_*                beam-sweep effect (multiple knobs)
+//     MASK_ROW_PITCH / COL_PITCH   scanline + phosphor grid pitch (px)
+//     MASK_LINE_WIDTH / DARKNESS   grid hairline
+//     TINT_COLOR                   monochrome phosphor tint preset
+//     GRAIN_INTENSITY              animated CRT speckle
+//     VIGNETTE_START/END/INTENSITY/CURVE   elliptic corner darkening
+//     HALATION_COLOR/STRENGTH      warm tube-wall glow ring (legacy,
+//                                  off; superseded by GLASS_VIGNETTE)
+//     TONEMAP_ROLLOFF              monitor-side knee strength
+// =====================================================================
 
 // =====================================================================
 // Layout / framing parameters that don't belong to any single effect:
@@ -92,7 +222,7 @@ DebugOut debug(float4 pos, float2 uv);
 // CRT bulge, 0.8 = pronounced fishbowl. Drives several downstream
 // effects: scanlines bow along the same curvature, the bezel knows how
 // far the curve pushes the corners outward, etc.
-#define CURVE_INTENSITY         0.25
+#define CURVE_INTENSITY         0.1
 
 float2 transformCurve(float2 uv) {
   uv -= 0.5;				// offcenter screen
@@ -104,300 +234,125 @@ float2 transformCurve(float2 uv) {
 }
 #endif
 
-#if ENABLE_BEZEL
 // =========================================================================
-// FRAME / GLASS edge — direct port of cool-retro-term's terminal_frame.frag.
+// FRAME geometry — shared by both BEZEL (plastic shell) and GLASS (faceplate)
 //
-// cool-retro-term renders the bezel as its own off-screen FBO using one
-// fragment shader (frame.frag), then alpha-composites it on top of the
-// terminal. We don't have a separate FBO, so this code runs in main() as
-// a final per-pixel "wrap the screen in a bezel" stage, but the
-// mathematical model is 1:1 with frame.frag:
+// The bezel and the glass live in the same coordinate system: a [0,1]²
+// glass aperture, anything outside it is the plastic shell. Both
+// effects compute their shading from a single signed distance to that
+// rounded-rect aperture, in PIXEL units, so smoothstep widths stay
+// resolution-independent and the two sides automatically agree on
+// where the rim is. Everything in this section is unconditional
+// infrastructure – disabling ENABLE_BEZEL or ENABLE_GLASS just turns
+// off the helpers below that consume these primitives, never the
+// primitives themselves.
 //
-//   * a single SIGNED distance to a ROUNDED-RECT glass aperture in
-//     PIXEL units (`distPixels`). Positive outside the glass, negative
-//     inside. EVERYTHING below is driven from this one value:
+// Inspired by cool-retro-term's terminal_frame.frag, but cleanly split
+// between the two material concerns:
 //
-//   * `inScreen   = smoothstep(0, 1px, -distPixels)`   – soft glass mask
-//                                                        with a 1-pixel
-//                                                        antialias band
-//                                                        across the rim.
-//
-//   * 4 DIRECTIONAL masks N/S/E/W, computed as the intersection of two
-//     diagonal smoothsteps on `coords.x ± coords.y`. Each mask is 1 on
-//     its own side of the rectangle, 0 on the opposite side, and
-//     smoothly interpolated through the diagonal seam at the corners.
-//     This is what produces the four-triangle "frame" partition you see
-//     when the bezel is wide.
-//
-//   * `frameShadow = e*0.66 + w*0.66 + n*0.33 + s*1.00` – asymmetric
-//     weighting that brightens the top and darkens the bottom, faking
-//     "light from above" on a flat plastic strip. Then multiplied by
-//     smoothstep(0, 5px, distPixels) so the strip darkens further the
-//     closer it gets to the glass aperture (the deep-black seam between
-//     plastic and glass that the user wanted).
-//
-//   * `glass = ambient * sqrt(prod(coords*(1-coords)) * 25) * inScreen`
-//     – a parabolic vignette painted on the glass that suggests a
-//     curved faceplate (bright centre, dark corners) without needing a
-//     real lighting model.
-//
-//   * static frame noise = rand(pixelCoords) * 0.04 added to frameTint
-//     to give the plastic a subtle matte-finish speckle that doesn't
-//     animate. (Distinct from ENABLE_GRAIN, which animates per frame
-//     and is applied across the glass.)
-//
-//   * final mix: `color = mix(frameTint, glass, inScreen)` – one soft
-//     transition through the glass rim. No hard if-out-of-rect cliff.
+//   BEZEL  – plastic. Directional bevel "light from above", tight
+//             black ring at the rim, ramp out to full plastic, faint
+//             screen-bias tint, single-pass bloom-buffer reflection
+//             approximation, matte-finish frame noise.
+//   GLASS  – faceplate. Subtle parabolic dome lift (curved-screen
+//             ambient), ultra-low-frequency screen haze (wide-bloom /
+//             content-aware blacklevel hybrid) and inner vignette
+//             that fuses the glass→ring→plastic transition.
 
-// === Frame (plastic) parameters ===
+// === Layout (used by both BEZEL and GLASS) ===
 
-// Solid plastic colour BEFORE any shading. cool-retro-term hard-codes
-// near-black plastic so the directional bevel and deep-black seam read
-// as "darker variations of dark", not "dark gaps in a bright frame".
-// Pick:
-//   0.05..0.10 -> JVC / black bezel look (default)
-//   0.20       -> dark grey, still reads as black under poor lighting
-//   0.55       -> 80s beige PC monitor (needs lower NOISE_STRENGTH)
-//   0.85       -> Apple IIc cream
-#define FRAME_COLOR             float3(0.16, 0.16, 0.16)
-
-// Glass-aperture corner radius in PHYSICAL PIXELS. The glass becomes a
-// rounded rectangle, so the dark seam between plastic and glass is also
-// rounded. cool-retro-term defaults to roughly 20 px; tune for taste:
+// Glass-aperture corner radius in PHYSICAL PIXELS. The glass is a
+// rounded rectangle, so the dark seam between plastic and glass is
+// also rounded.
 //   0   -> sharp 90° corners (purist CRT look)
 //   12  -> very subtle rounding
 //   24  -> noticeably round (default, "consumer monitor")
 //   60  -> very round, almost porthole
-#define FRAME_GLASS_RADIUS_PX   4.0
+#define GLASS_RADIUS_PX         2.0
 
-// AA softening width for the glass-rim mask (`inScreen`), in pixels.
-// 1.0 = single-pixel antialias band; raise for a softer rim glow.
-#define FRAME_EDGE_SOFT_PX      1.0
+// AA softening width for the glass-rim mask, in pixels.
+// 1.0 = single-pixel antialias band; raise for a softer rim.
+#define GLASS_EDGE_SOFT_PX      1.0
 
-// === Glass-rim seam (the dark band where plastic meets glass) ===
-// Decomposed into two stages so you can control them independently:
+// Portion of the viewport taken up by the plastic, on each side of
+// the glass, in PHYSICAL PIXELS. Equal-thickness on all four sides
+// regardless of viewport aspect ratio (the previous BEZEL_OUTER_WIDTH
+// used uv units which made L/R thicker than T/B on a 16:9 window).
+//   60   -> thin trim
+//   100  -> default
+//   180  -> chunky old-TV bezel
+#define BEZEL_OUTER_PX          20.0
+
+// Curve-bulge compensation in UV units. Must match how much
+// CURVE_INTENSITY pushes the corners of the glass past the [0,1] uv
+// range. This is approximated by the empirical fit at the edge
+// midpoint of the barrel transform:
 //
-//   1. PURE-BLACK RING right at the glass edge. For the first
-//      FRAME_BLACK_RING_PX pixels OUTSIDE the glass, the plastic is
-//      forced fully black – this is the crisp "embossed seam" look
-//      you see on real CRT bezels. Set to 0 for no ring (plain
-//      gradient seam).
-//   2. RAMP-BACK-TO-FULL after the ring, over FRAME_SEAM_PX pixels.
-//      Smooth transition from black ring out to full plastic shading.
-//      Wider value = the "black → not-black" gradient is softer and
-//      occupies more of the bezel; tighter value = the gradient is
-//      tucked right against the ring.
+//     bulge_at_edge_midpoint ≈ 0.025 + 0.0313 * CURVE_INTENSITY
 //
-// At distPixels < BLACK_RING_PX                                 -> 0 (ring)
-// At distPixels in [BLACK_RING_PX, BLACK_RING_PX + SEAM_PX]     -> 0..1 ramp
-// At distPixels > BLACK_RING_PX + SEAM_PX                       -> 1 (full plastic)
+// (The CORNER bulge is slightly larger – about
+//  0.025 + 0.0625 * CURVE_INTENSITY – so right at the four corners
+//  the visible plastic strip will be a couple of pixels thicker than
+//  BEZEL_OUTER_PX. That's a feature, not a bug: it reads as the
+//  faceplate curving outward into the corners, like a real CRT.)
 //
-// cool-retro-term effectively uses BLACK_RING_PX≈0, SEAM_PX=5 –
-// they get the crisp ring purely from the smoothstep being narrow
-// enough that the smooth start of the ramp reads as a hard line on
-// most displays. We split them apart to make the look easier to
-// dial in.
+// CURVE_INTENSITY=0.10 → ~0.028
+// CURVE_INTENSITY=0.25 → ~0.033 (default)
+// CURVE_INTENSITY=0.40 → ~0.038
 //
-//   3 .. 6   -> default (visible ring)
-//   0        -> no ring, just the legacy smoothstep gradient
-//   10       -> obvious thick black border
-#define FRAME_BLACK_RING_PX     10.0
+// Wrapped in parentheses so it can be used as a constant expression.
+#define BEZEL_CURVE_COMP        (0.025 + 0.0313 * CURVE_INTENSITY)
 
-// Width of the ramp from the ring out to fully-lit plastic, in PIXELS.
-//   5    -> cool-retro-term's value (very tight; ring + ramp read as a
-//           single hairline together)
-//   30   -> default (a clearly visible dark-fade band beyond the ring)
-//   80   -> half the bezel is the gradient, like a heavy vignette
-#define FRAME_SEAM_PX           30.0
+// === Shared helpers (SDF, noise, screen-bias grid) ===
 
-// Strength of the directional "light from above" bevel. 0 = flat plastic
-// at FRAME_COLOR brightness, 1 = full asymmetric crush (top edge bright,
-// bottom edge dark). frame.frag bakes the strength into the per-edge
-// weights so it's effectively 1; expose it here for taste-tuning.
-#define FRAME_DIRECTIONAL_GAIN  1.0
-
-// Strength of the matte-finish frame noise, in [0,1] linear. Calibrated
-// for FRAME_COLOR around 0.16: at 0.04 the noise reads as TV static on
-// dark plastic. Lower for cleaner plastic; raise for a textured finish.
-//   0.000  -> off (perfectly clean plastic)
-//   0.015  -> subtle micro-texture (default for black plastic)
-//   0.040  -> cool-retro-term's value (looks right on near-black plastic
-//             at lower DPI; can read as snow on bright plastic)
-#define FRAME_NOISE_STRENGTH    0.015
-
-// === Screen-bias bezel ambient ===
-// Adds a faint hue-shift to the plastic taken from N×N sub-regions of
-// the screen content – a soft "LED-strip" reflection that makes the
-// bezel feel alive when the terminal has bright colours, even though
-// cool-retro-term doesn't do this exact thing (theirs reflects the
-// bloom buffer instead, which we can't access in single-pass HLSL).
-// The contribution is multiplicative and centred around 1, so it
-// tints the existing plastic shading rather than replacing it; with
-// FRAME_BIAS_GAIN = 0 the bezel is purely geometric (frame.frag
-// behaviour).
-//   FRAME_BIAS_GAIN  Strength of the screen-content hue shift on the
-//                    plastic. 0.0 = pure geometric (default closest to
-//                    cool-retro-term's frame.frag), 0.4 = obvious tint.
-//   FRAME_BIAS_GRID  Sub-regions per axis (8 -> 8x8 = 64 cells).
-#define FRAME_BIAS_GAIN         0.20
-#define FRAME_BIAS_GRID         8
-
-// === Screen reflection on plastic rim ===
-// Single-pass approximation of cool-retro-term's "reflect the bloom
-// buffer onto the curved-glass-rim band" trick. They sample a real
-// pyramidally-blurred copy of the screen and additively blend it onto
-// the reflection band; we don't have a separate bloom buffer, so we
-// reuse the 8x8 screen-bias grid (`frameAmbientBias`) which is already
-// a low-frequency average of the screen content. The result is a soft
-// glow of whatever's on screen lighting up the plastic just outside the
-// glass – low-frequency only (no crisp text edges) but reads correctly
-// as "the screen is glowing onto its own bezel".
-//
-// On an empty/dark terminal this contributes ~nothing because the bias
-// average is near-black; on a bright terminal (e.g. an editor with
-// syntax-highlighted text, a cyan-bg file manager) it lights up the
-// rim convincingly.
-//
-//   FRAME_REFLECTION_PX    Width of the falloff band in PIXELS. Strongest
-//                          right at the glass rim, fades to zero at this
-//                          distance. Should be larger than FRAME_SEAM_PX
-//                          so the reflection extends past the seam.
-//                          Typical: 40 .. 120 px.
-//   FRAME_REFLECTION_GAIN  Peak additive lift at the rim, in linear RGB
-//                          per unit of bias colour. 0.0 disables.
-#define FRAME_REFLECTION_PX     80.0
-#define FRAME_REFLECTION_GAIN   0.6
-
-// === Glass-side parameters ===
-
-// Inner vignette band INSIDE the glass that fades from full brightness
-// in the centre down to FRAME_INNER_VIGNETTE_FLOOR right at the rim.
-// Driven from the SAME rounded-rect SDF (distPixels) as the inScreen
-// mask and the black ring on the plastic side, so the glass-edge
-// dimming, the black ring, and the plastic ramp share one continuous
-// curve. THIS is what makes cool-retro-term's glass→ring→plastic
-// transition look like a single seam instead of three abrupt stages.
-//
-// IMPORTANT: applied BEFORE tonemap (in main()), in HDR working space.
-// If we applied it after tonemap, a pixel already at 0.95 would drop
-// to 0.95*FLOOR and could never recover by raising EXPOSURE – the
-// downstream chain has nothing left to brighten. Doing it pre-tonemap
-// means a pixel sitting at HDR luminance 5.0 with FLOOR=0.5 becomes
-// 2.5 and STILL gets compressed to ~0.95 by the knee – so headroom is
-// preserved at the rim and only normal-brightness pixels there get
-// dimmed.
-//
-//   FRAME_INNER_VIGNETTE_PX     Width of the dimming band, in PIXELS,
-//                                measured INSIDE the glass from the
-//                                rim. The dimming ramps from FLOOR
-//                                at distPixels=0 up to 1 at
-//                                distPixels=-PX (deeper than that the
-//                                glass is full-bright).
-//                                  0   -> off (no inner vignette)
-//                                  40  -> tight band right at rim
-//                                  100 -> default (clearly visible)
-//                                  200 -> nearly half the glass dims
-//   FRAME_INNER_VIGNETTE_FLOOR  Brightness multiplier at the rim.
-//                                  1.0 -> no dimming (off)
-//                                  0.5 -> default (rim at half brightness)
-//                                  0.2 -> rim almost meets the black ring
-//                                  0.0 -> rim fully black, "fused" with the ring
-//   FRAME_INNER_VIGNETTE_CURVE  Power applied to the smoothstep ramp.
-//                                Reshapes how the dimming distributes
-//                                over the band:
-//                                  0.5 -> dims fast near the rim, holds
-//                                          bright deeper (concave / banded
-//                                          look – sharp glass interior,
-//                                          quick fade-to-dark at edge)
-//                                  1.0 -> plain smoothstep (default)
-//                                  2.0 -> dims slowly, then plunges
-//                                          (convex – most of the band is
-//                                          near full bright, dark only
-//                                          right next to the rim)
-//                                  4.0 -> very pronounced "edge only" dip
-//   FRAME_INNER_VIGNETTE_BANDS  Number of soft bands inside the dimming
-//                                ramp. 0 = smooth (default), 3..6 = a
-//                                visible "phosphor halo ring" pattern
-//                                (the dim region is sliced into rings
-//                                that sub-step in brightness like the
-//                                old CRT halation cones). Bands are
-//                                soft-stepped, not hard, so they read
-//                                as concentric arcs rather than aliased
-//                                contours.
-#define FRAME_INNER_VIGNETTE_PX     100.0
-#define FRAME_INNER_VIGNETTE_FLOOR  0.5
-#define FRAME_INNER_VIGNETTE_CURVE  1.6
-#define FRAME_INNER_VIGNETTE_BANDS  0
-
-// Ambient light scalar for the parabolic glass dome. cool-retro-term
-// composites the dome onto the terminal at a SMALL alpha (~0.3 *
-// ambientLight), so its visual contribution is modest. We approximate
-// that with a small additive lift; if you set it too high (>0.15) you
-// get an obvious bright spot in the centre of the glass on dark
-// terminals, which doesn't match what cool-retro-term actually shows.
-//   0.00 -> off (no curved-faceplate hint)
-//   0.05 -> default (subtle, only really visible on dark backgrounds)
-//   0.20 -> obvious bright dome (use only if the terminal is mostly
-//           black and you want the spotlight effect)
-#define FRAME_AMBIENT           0.05
-
-// === Layout ===
-
-// Portion of the viewport taken up by the plastic, on each side of the
-// glass. Same semantics as before. cool-retro-term controls this through
-// `frameSize`; same idea here.
-#define BEZEL_OUTER_WIDTH       0.1
-
-// Curve-bulge compensation. Must mirror the constant `C` in main()'s
-// rescale block that maps post-curve uv into bezel space. The frame
-// stage doesn't apply curvature itself (CRT curve already happened
-// upstream), but we still need this to fold post-curve uv back into a
-// bezel-padded `coords` rectangle on which the SDF and direction masks
-// are evaluated.
-#define BEZEL_CURVE_COMP        0.06
-
-// Signed distance from `coords` (in [0,1] glass-aperture space) to the
-// rounded-rect glass boundary. Positive outside the glass, negative
-// inside. Computed in PIXEL units so the smoothstep widths above are
-// always resolution-independent. (Direct port of cool-retro-term's
-// `roundedRectSdfPixels`.)
-float frameRoundedRectSdfPixels(float2 p, float2 topLeft, float2 bottomRight,
-                                float radiusPixels)
+// Signed distance from `coords` (in [0,1] glass-aperture space) to
+// the rounded-rect glass boundary, in PIXELS. Positive outside the
+// glass, negative inside. Direct port of cool-retro-term's
+// `roundedRectSdfPixels`.
+float glassSdfPixels(float2 coords)
 {
-  float2 sizePixels   = (bottomRight - topLeft) * Resolution;
-  float2 centerPixels = (topLeft + bottomRight) * 0.5 * Resolution;
-  float2 localPixels  = p * Resolution - centerPixels;
-  float2 halfSize     = sizePixels * 0.5 - float2(radiusPixels, radiusPixels);
+  float2 sizePixels   = Resolution;
+  float2 centerPixels = 0.5 * Resolution;
+  float2 localPixels  = coords * Resolution - centerPixels;
+  float2 halfSize     = sizePixels * 0.5 - float2(GLASS_RADIUS_PX, GLASS_RADIUS_PX);
   float2 d            = abs(localPixels) - halfSize;
   return length(max(d, float2(0.0, 0.0)))
        + min(max(d.x, d.y), 0.0)
-       - radiusPixels;
+       - GLASS_RADIUS_PX;
 }
 
-// Hash for the static frame noise. Same cheap sin/dot trick as
-// frame.frag. We don't reuse the GRAIN block's `permute` PRNG because
-// that one is keyed on (uv, Time) for animation; frame noise must be
-// frame-coherent so the plastic has a consistent micro-texture.
-float frameRand2(float2 v)
+// Soft glass-area mask. Returns 1 well inside the glass, 0 well
+// outside, with a GLASS_EDGE_SOFT_PX antialias band across the rim.
+float glassInScreen(float distPixels)
+{
+  return smoothstep(0.0, GLASS_EDGE_SOFT_PX, -distPixels);
+}
+
+// Hash for static frame noise (frame-coherent micro-texture, never
+// animated). cool-retro-term's classic sin/dot trick.
+float frameNoise(float2 v)
 {
   return frac(sin(dot(v, float2(12.9898, 78.233))) * 43758.5453);
 }
 
-// === Screen-bias ambient (FRAME_BIAS_*) ===========================
-// 8×8 sampled grid of average screen sub-region colours, bilinearly
-// interpolated, used to tint the plastic with a faint reflection of
-// what's on the screen. Equivalent to the bezelAmbient/bezelRegion
-// helpers from earlier branches – kept here scoped to ENABLE_BEZEL
-// so it doesn't leak symbols when the bezel is disabled.
+// 8×8 average-colour grid of the screen content, bilinearly blended.
+// Used by both BEZEL (rim tint + reflection) and GLASS (low-frequency
+// haze) to read what's currently on screen at very low spatial
+// frequency. Lives in the shared block because deactivating either
+// half shouldn't cost the other half its data source.
+//
+// The grid resolution is fixed at 8×8 here. (Earlier versions made it
+// configurable; in practice 8 hits a good balance and exposing it as
+// a knob added little.) If you want a different coverage, change the
+// constant in both functions.
 
-float3 frameRegionColour(int gx, int gy)
+float3 screenRegionColour(int gx, int gy)
 {
-  float inv = 1.0 / (float)FRAME_BIAS_GRID;
+  const int N = 8;
+  float inv = 1.0 / (float)N;
   float2 cellMid = (float2((float)gx, (float)gy) + 0.5) * inv;
 
-  // 5-tap average inside the cell so each region is a real spatial
-  // average rather than a single texel.
+  // 5-tap intra-cell average so each region is a real spatial average.
   float3 acc = shaderTexture.Sample(samplerState, cellMid).rgb * 0.4;
   const float2 offs[4] = {
     float2(-0.25, -0.25), float2( 0.25, -0.25),
@@ -412,12 +367,12 @@ float3 frameRegionColour(int gx, int gy)
   return acc;
 }
 
-// Bilinearly blend the four nearest sub-region colours so the bezel
-// transitions smoothly between regions instead of showing hard cell
-// edges. `projUV` is the bezel point projected onto the screen [0,1].
-float3 frameAmbientBias(float2 projUV)
+// Bilinearly-blended 8×8 average of the screen at glass-uv `projUV`
+// (clamped to [0,1]). Smoothstepped tap fractions so cell boundaries
+// don't show up.
+float3 screenAmbientBias(float2 projUV)
 {
-  float N = (float)FRAME_BIAS_GRID;
+  const float N = 8.0;
   float2 g = projUV * N - 0.5;
   float2 g0 = floor(g);
   float2 t  = saturate(g - g0);
@@ -428,41 +383,120 @@ float3 frameAmbientBias(float2 projUV)
   int x1 = (int)clamp(g0.x + 1.0, 0.0, N - 1.0);
   int y1 = (int)clamp(g0.y + 1.0, 0.0, N - 1.0);
 
-  float3 c00 = frameRegionColour(x0, y0);
-  float3 c10 = frameRegionColour(x1, y0);
-  float3 c01 = frameRegionColour(x0, y1);
-  float3 c11 = frameRegionColour(x1, y1);
+  float3 c00 = screenRegionColour(x0, y0);
+  float3 c10 = screenRegionColour(x1, y0);
+  float3 c01 = screenRegionColour(x0, y1);
+  float3 c11 = screenRegionColour(x1, y1);
   return lerp(lerp(c00, c10, ts.x), lerp(c01, c11, ts.x), ts.y);
 }
 
-// Compose the final on-screen pixel colour from:
-//   * `screenColor`   – the post-fx terminal output (everything that
-//                        already happened in main(): bloom, scanlines,
-//                        chroma, vignette, etc.)
-//   * `coords`        – the [0,1] glass-aperture coordinate. Anything
-//                        outside [0,1] is plastic; inside is glass.
+
+#if ENABLE_BEZEL
+// =========================================================================
+// BEZEL — the plastic shell around the glass.
 //
-// Returns the final RGB. Alpha is left to the caller (we don't mess
-// with it because vignette() already produced the correct alpha for
-// the compositor).
-float3 frameCompose(float3 screenColor, float2 coords)
+// Independent of ENABLE_GLASS. The bezel is a flat rectangular strip
+// outside [0,1] in `coords` space; this stage gives it the look of
+// moulded matte plastic with directional lighting, a tight black
+// seam at the glass rim, optional screen-content tint and rim
+// reflection, and a static matte-finish noise.
+//
+// Mathematical model (1:1 with cool-retro-term's frame.frag):
+//   * 4 directional masks N/S/E/W via diagonal smoothsteps on
+//     coords.x ± coords.y. Asymmetric weights bake "light from above":
+//     top edge brightest, bottom edge darkest.
+//   * frameShadow = (e*0.66 + w*0.66 + n*0.33 + s*1.00) * seamRamp,
+//     where seamRamp goes 0 inside BEZEL_BLACK_RING_PX of the glass
+//     and ramps to 1 over BEZEL_SEAM_PX – producing the embossed
+//     black ring + soft fade out to full plastic.
+//   * frameTint = BEZEL_COLOR * frameShadow * biasTint + reflection
+//                 + matte noise.
+
+// Solid plastic colour BEFORE any shading. cool-retro-term hard-codes
+// near-black plastic so the bevel and seam read as "darker variations
+// of dark", not "dark gaps in a bright frame".
+//   0.05..0.10 -> JVC / black bezel look
+//   0.16       -> default (very dark grey, reads as black)
+//   0.20       -> dark grey
+//   0.55       -> 80s beige PC monitor (needs lower NOISE_STRENGTH)
+//   0.85       -> Apple IIc cream
+#define BEZEL_COLOR             float3(0.2, 0.2, 0.2)
+
+// === Bezel directional bevel ===
+// Strength of the asymmetric "light from above" shading. 0 = flat
+// plastic at BEZEL_COLOR brightness, 1 = full asymmetric crush
+// (cool-retro-term's value).
+#define BEZEL_DIRECTIONAL_GAIN  1.0
+
+// === Bezel rim seam (deep-black ring + ramp out) ===
+// 1. PURE-BLACK RING at the glass edge: the first BEZEL_BLACK_RING_PX
+//    pixels OUTSIDE the glass are forced fully black.
+// 2. RAMP back to full plastic over BEZEL_SEAM_PX pixels.
+// At distPixels < BLACK_RING_PX                      -> 0 (ring)
+// At distPixels in [BLACK_RING_PX, +SEAM_PX]         -> 0..1 ramp
+// At distPixels > BLACK_RING_PX + SEAM_PX            -> 1 (full plastic)
+#define BEZEL_BLACK_RING_PX     4.0
+#define BEZEL_SEAM_PX           6.0
+
+// === Bezel matte-finish noise ===
+// Static frame noise added on top of the plastic shading.
+//   0.000  -> off
+//   0.015  -> subtle micro-texture (default for black plastic)
+//   0.040  -> cool-retro-term's value (TV-static look on bright plastic)
+#define BEZEL_NOISE_STRENGTH    0.015
+
+// === Bezel screen-bias tint ===
+// Faint hue shift on the plastic from the 8×8 screen colour bias.
+// Multiplicative around 1.0 so it tints existing shading rather than
+// replacing it; applied AFTER the seam ramp so it cannot lift the
+// black ring back out of zero.
+//   0.00 -> pure-geometric plastic (closest to cool-retro-term)
+//   0.20 -> default (subtle ambient hue)
+//   0.40 -> obvious tint
+#define BEZEL_BIAS_GAIN         0.20
+
+// === Bezel rim reflection ===
+// Single-pass approximation of cool-retro-term's "reflect the bloom
+// buffer onto the curved-glass-rim band". They sample a real
+// pyramidally-blurred screen copy; we reuse the 8×8 screen-bias grid
+// as our blurred screen surrogate – low-frequency only, no crisp text
+// edges, but on a colourful terminal the rim still glows the right hue.
+//
+// Active OUTSIDE the black ring so the embossed seam stays pitch black
+// no matter how bright the screen.
+//
+// IMPORTANT: BEZEL_REFLECTION_PX is the smoothstep FALLOFF DISTANCE
+// from the outer edge of the black ring. Reflection reaches 0 at
+// distance ≈ BEZEL_REFLECTION_PX past the ring. If this is smaller
+// than BEZEL_OUTER_PX, the OUTER strip of plastic gets no reflection
+// and reads as a "second, darker bezel layer" beyond the lit-rim
+// region. To avoid that two-tone look set BEZEL_REFLECTION_PX to at
+// least BEZEL_OUTER_PX, ideally 1.5–2× so the reflection hasn't
+// fallen below ~30–50% by the time it reaches the viewport edge.
+//
+//   80  → cool-retro-term-style tight rim glow that DOES end before
+//          the viewport edge if BEZEL_OUTER_PX is large
+//   200 → default for BEZEL_OUTER_PX=100, gives ~50% reflection at
+//          the viewport edge so plastic looks uniform
+//   400 → reflection essentially constant across the bezel
+//
+//   BEZEL_REFLECTION_GAIN  Peak additive lift. 0 disables.
+#define BEZEL_REFLECTION_PX     100.0
+#define BEZEL_REFLECTION_GAIN   0.6
+
+// Plastic shading function. Returns the final BEZEL colour at `coords`.
+// `distPixels` is the precomputed glass SDF in pixels (positive outside
+// the glass). Reading both the SDF and the inScreen mask lets the
+// caller compute them once for both BEZEL and GLASS.
+float3 bezelShade(float2 coords, float distPixels, float inScreen)
 {
-  // ----- 1. SDF to the rounded-rect glass aperture (in pixels) -----
-  // Same dimensions cool-retro-term's frame.frag uses: the [0,0]–[1,1]
-  // rectangle is the glass; outside that is plastic.
-  float distPixels = frameRoundedRectSdfPixels(
-      coords, float2(0.0, 0.0), float2(1.0, 1.0), FRAME_GLASS_RADIUS_PX);
-
-  // ----- 2. inScreen mask: soft glass area, 0 on plastic, 1 on glass -----
-  float inScreen = smoothstep(0.0, FRAME_EDGE_SOFT_PX, -distPixels);
-
-  // ----- 3. Four directional masks (N/S/E/W) via diagonal smoothsteps -----
-  // The diagonal seams `coords.x = coords.y` and `coords.x = 1 - coords.y`
-  // partition the viewport into four triangles meeting at the centre,
-  // with the glass rectangle inscribed. Each triangle is one of the four
-  // bezel strips. seamWidth gives the diagonals their AA softening so
-  // the four-strip seams read as smooth gradients, not hard creases.
-  float seamWidth = max(FRAME_GLASS_RADIUS_PX, 0.5) / min(Resolution.x, Resolution.y);
+  // ----- Four directional masks (N/S/E/W) via diagonal smoothsteps -----
+  // Diagonals coords.x = coords.y and coords.x = 1 - coords.y partition
+  // the viewport into four triangles meeting at the centre, with the
+  // glass rectangle inscribed. Each triangle is one bezel strip; AA
+  // softening on the diagonals is GLASS_RADIUS_PX-scaled so corners
+  // don't crease.
+  float seamWidth = max(GLASS_RADIUS_PX, 0.5) / min(Resolution.x, Resolution.y);
 
   float e = min(
     smoothstep(-seamWidth, seamWidth, coords.x - coords.y),
@@ -481,148 +515,188 @@ float3 frameCompose(float3 screenColor, float2 coords)
     smoothstep(-seamWidth, seamWidth, (1.0 - coords.x) - coords.y)
   );
 
-  // ----- 4. frameShadow: asymmetric "light from above" + deep-black seam -----
-  // Per-edge weights baked into frame.frag: top is dimmest in the
-  // contribution sum (0.33), bottom is full (1.00), sides are mid
-  // (0.66). The combined sum, since these masks partition into 4
-  // triangles, integrates to ~1 at any point – so the asymmetry shows
-  // up as "the top triangle is darker than the bottom triangle on the
-  // raw plastic", which under the conventional "light from above"
-  // intuition reads as the bottom strip lying in shadow.
+  // Asymmetric "light from above" weights: top dimmest contribution,
+  // bottom full, sides mid.
   float frameShadow = (e * 0.66 + w * 0.66 + n * 0.33 + s * 1.00);
-  // Multiply by a two-piece ramp:
-  //   * For distPixels in [0, FRAME_BLACK_RING_PX]    -> 0  (pure-black ring)
-  //   * For distPixels in [RING, RING + SEAM]         -> smoothstep 0..1
-  //   * Beyond                                        -> 1
-  // This produces a crisp embossed black border at the rim, then a
-  // smooth fade out to full plastic shading, instead of a single
-  // smoothstep that turned into a soft gradient with no hard edge.
-  frameShadow *= smoothstep(FRAME_BLACK_RING_PX,
-                            FRAME_BLACK_RING_PX + FRAME_SEAM_PX,
+
+  // Two-piece seam ramp: 0 inside the black ring, 0..1 across the
+  // seam ramp, 1 beyond.
+  frameShadow *= smoothstep(BEZEL_BLACK_RING_PX,
+                            BEZEL_BLACK_RING_PX + BEZEL_SEAM_PX,
                             distPixels);
 
-  // Allow tuning the directional bevel strength. cool-retro-term hard-
-  // codes this to 1.0; we expose a knob.
-  frameShadow = lerp(1.0, frameShadow, FRAME_DIRECTIONAL_GAIN);
+  // Optional taste-tuning of the directional contribution.
+  frameShadow = lerp(1.0, frameShadow, BEZEL_DIRECTIONAL_GAIN);
 
-  // ----- 5. Plastic colour: tint * shadow + screen-bias + matte noise -----
-  float3 frameTint = FRAME_COLOR * frameShadow;
+  // Plastic = base colour × shadow.
+  float3 tint = BEZEL_COLOR * frameShadow;
 
-  // Screen-bias is computed once and reused for both the multiplicative
-  // hue tint and the additive rim reflection below.
-  float3 bias = frameAmbientBias(saturate(coords));
+  // Compute screen-bias once; reused for tint + reflection.
+  float3 bias = screenAmbientBias(saturate(coords));
 
-  // Faint screen-bias hue shift on the plastic. Multiplicative around
-  // 1.0 so it tints the existing shading rather than replacing it.
-  // Critically: applied AFTER frameShadow's deep-black seam multiply,
-  // so the bias cannot lift the seam back out of black – frameShadow
-  // approaches 0 there, so frameTint is already 0 and any tint
-  // multiplied into 0 stays 0. The bias only colours the lit
-  // portions of the plastic where there's something to tint.
-  frameTint *= 1.0 + (bias - 0.5) * 2.0 * FRAME_BIAS_GAIN;
+  // Multiplicative bias hue shift. Applied AFTER the seam ramp so the
+  // black ring stays black: tint is already 0 there, so any multiply
+  // stays 0.
+  tint *= 1.0 + (bias - 0.5) * 2.0 * BEZEL_BIAS_GAIN;
 
-  // ----- 5b. Rim reflection (single-pass approximation) -----
-  // Additive lift on the plastic just OUTSIDE the glass that fades with
-  // distance from the rim. Source colour is the same low-frequency
-  // screen bias as above – so a bright/colourful terminal lights up the
-  // rim with its own ambient hue, while a dark terminal contributes
-  // nearly nothing. This stands in for cool-retro-term's true bloom-
-  // buffer reflection, which we can't replicate in a single pass.
-  //
-  // The reflection starts AFTER the pure-black ring, so the embossed
-  // seam stays pitch black no matter how bright the screen content
-  // gets. It then ramps up over a few pixels and fades over
-  // FRAME_REFLECTION_PX.
-  float reflectStart  = FRAME_BLACK_RING_PX;
-  float reflectEnd    = FRAME_BLACK_RING_PX + FRAME_REFLECTION_PX;
+  // Additive rim reflection, masked to the bezel side and starting at
+  // the outer edge of the black ring.
+  float reflectStart  = BEZEL_BLACK_RING_PX;
+  float reflectEnd    = BEZEL_BLACK_RING_PX + BEZEL_REFLECTION_PX;
   float reflectFalloff = (1.0 - smoothstep(reflectStart, reflectEnd,
                                            max(distPixels, 0.0)))
                        * smoothstep(reflectStart, reflectStart + 2.0,
                                     max(distPixels, 0.0));
   float plasticMask = 1.0 - inScreen;
-  frameTint += bias * (FRAME_REFLECTION_GAIN * reflectFalloff * plasticMask);
+  tint += bias * (BEZEL_REFLECTION_GAIN * reflectFalloff * plasticMask);
 
-  float  noise     = frameRand2(coords * Resolution) - 0.5;
-  frameTint = saturate(frameTint + float3(noise, noise, noise) * FRAME_NOISE_STRENGTH);
+  // Matte-finish noise.
+  float noise = frameNoise(coords * Resolution) - 0.5;
+  tint = saturate(tint + float3(noise, noise, noise) * BEZEL_NOISE_STRENGTH);
 
-  // ----- 6. Glass parabolic vignette -----
-  // sqrt(prod(coords * (1-coords)) * 25) is a normalised dome that
-  // peaks at 1.0 in the centre of the glass and falls to 0 at the
-  // edges. cool-retro-term multiplies by `inScreen` so the dome only
-  // brightens INSIDE the glass; we do the same. The dome is added on
-  // top of the screen content via an additive lift, NOT a replace,
-  // because the screen content is what we actually want to read –
-  // the dome just suggests a curved faceplate gently catching light.
+  return tint;
+}
+#endif
+
+
+#if ENABLE_GLASS
+// =========================================================================
+// GLASS — the faceplate of the simulated CRT.
+//
+// Independent of ENABLE_BEZEL. Three terms, all driven from the same
+// rounded-rect SDF the bezel uses, so the glass and the bezel
+// automatically agree on where the rim is:
+//
+//   * DOME (glassDome)       Subtle additive parabolic lift suggesting
+//                             a curved faceplate catching ambient light.
+//                             Centre-bright, edge-zero, additive.
+//   * HAZE (glassHaze)       Ultra-low-frequency content-aware lift
+//                             from the 8×8 screen-bias grid. Reads as
+//                             both wide bloom AND content-aware black-
+//                             level: bright text leaks colour into the
+//                             surrounding glass, blacks near coloured
+//                             content take on that colour, blacks far
+//                             from any content stay clean.
+//   * VIGNETTE (glassVignette) Multiplicative dim of the glass interior
+//                             near the rim, sharing the rounded-rect
+//                             SDF with the bezel's black ring so the
+//                             glass→ring→plastic transition reads as
+//                             one continuous curve.
+//
+// All three operate in HDR working space (called BEFORE the final
+// monitor tonemap in main()).
+
+// === Glass dome lift ===
+// Parabolic peak in the centre of the glass that fades to 0 at the rim.
+// cool-retro-term composites the dome onto the screen at low alpha so
+// its visual contribution is modest – we follow that.
+//   0.00 -> off
+//   0.05 -> default (subtle, only really visible on dark backgrounds)
+//   0.20 -> obvious bright-centre spotlight
+#define GLASS_DOME_GAIN         0.05
+
+// === Glass haze (ultra-low-frequency screen bloom) ===
+// Additive lift from the 8×8 screen-bias grid, dome-shaped so the
+// haze peaks toward the centre and falls to 0 at the rim where the
+// vignette and ring take over.
+//
+// Doubles as a content-aware blacklevel: each region's blacks get
+// lifted toward that region's local average, while blacks far from
+// any colour stay at the static BLACKLEVEL floor.
+//
+//   GLASS_HAZE_GAIN  Peak additive lift per unit of bias colour.
+//                      0.00 -> off
+//                      0.05 -> default (subtle low-frequency glow)
+//                      0.15 -> obvious "lit from within"
+//                      0.30 -> milky, hides text contrast
+//   GLASS_HAZE_DOME  Power on the dome shape (haze concentration):
+//                      0.0 -> uniform across the glass
+//                      1.0 -> default (peak in centre, 0 at rim)
+//                      2.0 -> tight central concentration only
+#define GLASS_HAZE_GAIN         0.05
+#define GLASS_HAZE_DOME         1.0
+
+// === Glass inner-rim vignette ===
+// Multiplicative dim of the glass interior near the rim. Shares the
+// rounded-rect SDF with the bezel's black ring, so the glass-edge
+// dimming, the ring, and the plastic ramp share one continuous curve.
+// This is what fuses the three transitions into one smooth seam.
+//
+//   GLASS_VIGNETTE_PX     Width of the dimming band in pixels (inside
+//                          the glass, measured from the rim).
+//                            0   -> off
+//                            40  -> tight band right at the rim
+//                            100 -> default
+//                            200 -> nearly half the glass dims
+//   GLASS_VIGNETTE_FLOOR  Brightness multiplier at the rim itself.
+//                            1.0 -> off
+//                            0.5 -> default (rim at half brightness)
+//                            0.2 -> rim almost meets the black ring
+//                            0.0 -> rim fully black
+//   GLASS_VIGNETTE_CURVE  Power on the smoothstep ramp.
+//                            0.5 -> dims fast near rim, holds bright
+//                                    deeper (sharp glass interior)
+//                            1.6 -> default (gentle holding then plunge)
+//                            4.0 -> very pronounced "edge only" dip
+#define GLASS_VIGNETTE_PX       100.0
+#define GLASS_VIGNETTE_FLOOR    0.7
+#define GLASS_VIGNETTE_CURVE    1.5
+
+// Returns the glass dome additive lift at `coords`. inScreen masks
+// it to the glass interior.
+float3 glassDome(float2 coords, float inScreen)
+{
   float prodTerm = coords.x * coords.y * (1.0 - coords.x) * (1.0 - coords.y);
   float dome     = sqrt(saturate(prodTerm * 25.0)) * inScreen;
-  float3 glassLift = FRAME_AMBIENT * dome;
-
-  // ----- 7. Final mix -----
-  // mix(frameTint, screenColor + glassLift, inScreen). Outside glass
-  // (inScreen=0) we get pure plastic; inside we get the screen content
-  // plus the parabolic dome lift. The smoothstep that produced
-  // inScreen handles the rim antialias automatically, so the seam
-  // between the two materials is a soft 1-px gradient with no hard
-  // line.
-  //
-  // The INNER VIGNETTE that dims the glass interior near the rim is
-  // applied UPSTREAM of this stage, in main(), BEFORE tonemap. That
-  // way the dimming happens in HDR space where bright pixels still
-  // have headroom – a value of 5.0 dimmed to 2.5 still tonemaps
-  // close to white, so EXPOSURE keeps working at the rim. If we
-  // multiplied here (post-tonemap), bright text near the rim would
-  // be permanently capped below 1.0.
-  float3 glassPixel = screenColor + glassLift;
-  return lerp(frameTint, glassPixel, inScreen);
+  return float3(dome, dome, dome) * GLASS_DOME_GAIN;
 }
 
-// Inner-glass vignette helper. Returns a multiplier in
-// [FRAME_INNER_VIGNETTE_FLOOR, 1.0] that should be applied to the
-// terminal colour BEFORE tonemap. Outside the glass (distPixels >= 0)
-// the multiplier is 1.0 so the plastic side is untouched – frameCompose
-// handles plastic shading independently.
-//
-// Uses the SAME signed distance as frameCompose so the dimming, the
-// pure-black ring, and the plastic ramp share one curve.
-float frameInnerVignette(float2 coords)
+// Returns the glass haze additive lift at `coords`. distPixels is the
+// precomputed glass SDF; the helper only adds energy inside the glass.
+float3 glassHaze(float2 coords, float distPixels)
 {
-  float distPixels = frameRoundedRectSdfPixels(
-      coords, float2(0.0, 0.0), float2(1.0, 1.0), FRAME_GLASS_RADIUS_PX);
+  if (distPixels >= 0.0) return float3(0.0, 0.0, 0.0);
 
-  // Inside the glass, distPixels < 0; -distPixels in [0, ∞) measures
-  // how far we are FROM the rim. Outside the glass we early-out so the
-  // helper stays a no-op for plastic pixels.
+  float3 bias = screenAmbientBias(saturate(coords));
+
+  float prodTerm = coords.x * coords.y * (1.0 - coords.x) * (1.0 - coords.y);
+  float dome     = sqrt(saturate(prodTerm * 25.0));
+  dome = pow(saturate(dome), GLASS_HAZE_DOME);
+
+  return bias * (GLASS_HAZE_GAIN * dome);
+}
+
+// Returns the inner-rim vignette multiplier in
+// [GLASS_VIGNETTE_FLOOR, 1.0]. distPixels is the precomputed glass
+// SDF. Outside the glass returns 1.0 (no-op for plastic pixels).
+float glassVignette(float distPixels)
+{
   if (distPixels >= 0.0) return 1.0;
 
-  // Linear progression across the band: 0 at the rim, 1 once we're
-  // PX deeper than the rim. saturate handles "deep inside the glass".
-  float u = saturate(-distPixels / max(FRAME_INNER_VIGNETTE_PX, 1e-5));
-
-  // Reshape with smoothstep first (cubic ease) and then a power so the
-  // dimming is genuinely curved. CURVE > 1 -> dim only near the rim
-  // (most of the glass stays bright); CURVE < 1 -> dim across most of
-  // the band, only the deepest interior is full bright.
+  float u = saturate(-distPixels / max(GLASS_VIGNETTE_PX, 1e-5));
   float t = smoothstep(0.0, 1.0, u);
-  t = pow(t, FRAME_INNER_VIGNETTE_CURVE);
+  t = pow(t, GLASS_VIGNETTE_CURVE);
 
-  // Optional banded reshape: chop the [0,1] range into N+1 soft steps
-  // that read as concentric arcs in the dim region. Each step is
-  // ramped with smoothstep so transitions stay anti-aliased. When
-  // BANDS=0 the chain compiles to identity and t passes through.
-  #if FRAME_INNER_VIGNETTE_BANDS > 0
-  {
-    float N  = (float)FRAME_INNER_VIGNETTE_BANDS;
-    float ts = t * N;                  // step index in [0, N]
-    float si = floor(ts);              // base step
-    float sf = ts - si;                // fractional in step
-    // Ramp each step's fractional part smoothly so the seams are soft.
-    // f(0)=0, f(1)=1, smooth between.
-    float sfSmooth = smoothstep(0.0, 1.0, sf);
-    t = (si + sfSmooth) / N;
-  }
-  #endif
+  return lerp(GLASS_VIGNETTE_FLOOR, 1.0, t);
+}
+#endif
 
-  return lerp(FRAME_INNER_VIGNETTE_FLOOR, 1.0, t);
+
+#if ENABLE_BEZEL || ENABLE_GLASS
+// =========================================================================
+// COMPOSITE — soft mix between plastic and glass at the rounded-rect rim.
+//
+// Pure linear-light alpha blend. inScreen is the AA mask from
+// glassInScreen(); the caller passes a fully-shaded plastic colour
+// (or 0 when ENABLE_BEZEL is off) and a fully-shaded glass colour
+// (the post-fx terminal output, possibly with dome/haze added).
+//
+// This function intentionally has NO knowledge of either side's
+// shading – it just lerps. All look-and-feel decisions live in
+// bezelShade() and the glass* helpers.
+float3 bezelGlassMix(float3 plasticColor, float3 glassColor, float inScreen)
+{
+  return lerp(plasticColor, glassColor, inScreen);
 }
 #endif
 
@@ -1608,7 +1682,7 @@ float4 vignette(float4 color, float2 uv)
 // Typical EXPOSURE range: 1.0 .. 1.8. Past that you're in "overdrive"
 // territory and you'll see the tonemap desaturate highlights (which is
 // physically correct, but can make white text look creamy).
-#define BRIGHTNESS_EXPOSURE     3.5
+#define BRIGHTNESS_EXPOSURE     1.6
 #define BRIGHTNESS_LIFT         0.02
 
 float3 brightness(float3 color)
@@ -1722,53 +1796,99 @@ float4 main(PSInput pin) : SV_TARGET {
   // early-out, so those out-of-range values are never evaluated.
   float2 curveuv = uv;
 
-  #if ENABLE_BEZEL
-  // After curve, the viewport's uv range is roughly [-C, 1+C] where C is
-  // the amount the CRT curvature bulges the corners outward (about 0.05
-  // at CURVE_INTENSITY = 0.4). We want the final mapping to be:
+  #if ENABLE_BEZEL || ENABLE_GLASS
+  // After curve, the viewport's uv range is roughly [-C, 1+C] on each
+  // axis where C = BEZEL_CURVE_COMP is the amount the CRT curvature
+  // bulges corners outside [0,1]. The bezel rescale below produces:
   //   glass  = uv ∈ [0, 1]
-  //   bezel  = the outer BEZEL_OUTER_WIDTH strip of the viewport
-  // so we first compensate for the curve bulge, then rescale so that
-  // BEZEL_OUTER_WIDTH controls the bezel thickness directly.
+  //   bezel  = an EQUAL-THICKNESS plastic strip on every side, of
+  //            BEZEL_OUTER_PX pixels regardless of viewport aspect.
   //
-  // If you ask for a thinner bezel (W small), the glass grows almost to
-  // the viewport edge; if you ask for a thicker one, the glass shrinks.
-  // Crucially: the curve-produced outer strip is always absorbed by the
-  // glass, so shrinking W never re-introduces a black ring around the
-  // curved corners.
+  // Per-axis scaling: BEZEL_OUTER_PX is converted to uv on each axis
+  // (px / Resolution.x for X, px / Resolution.y for Y). On a 16:9
+  // viewport the X uv strip is THINNER than the Y strip in uv terms,
+  // but post-rescale both correspond to the same number of pixels,
+  // which is what the user actually sees. (The earlier
+  // BEZEL_OUTER_WIDTH used isotropic uv units and so produced thicker
+  // L/R bezels than T/B on widescreen windows.)
+  //
+  // Curve-bulge compensation C is uniform: the barrel distortion
+  // pushes both axes outside [0,1] by roughly the same uv amount, so
+  // both X and Y rescales subtract the same C.
+  //
+  // This rescale runs whenever EITHER side is enabled, because the
+  // GLASS effects (vignette/dome/haze) are also driven from the SDF
+  // that this rescale establishes.
   {
-    float C = BEZEL_CURVE_COMP;            // compensation for curve bulge
-    float scale = 1.0 + 2.0 * (BEZEL_OUTER_WIDTH - C);
-    uv = (uv + C) / (1.0 + 2.0 * C);       // undo the curve bulge range
-    uv = uv * scale + (1.0 - scale) * 0.5; // rescale to add bezel of width W
+    float2 res = max(Resolution, float2(1.0, 1.0));
+    float  C   = BEZEL_CURVE_COMP;
+
+    // Plastic-strip thickness in uv units, per axis. Each axis converts
+    // the same pixel count BEZEL_OUTER_PX to its own uv ratio, which
+    // is what gives equal-thickness plastic on every side regardless
+    // of the viewport's aspect.
+    float2 bezelUV = float2(BEZEL_OUTER_PX, BEZEL_OUTER_PX) / res;
+
+    // Two-step remap, both pieces APPLIED PER AXIS so the glass winds
+    // up centred and pixel-equal on all four sides:
+    //
+    //   step 1 (curve undo):  uv = (uv + C) / (1 + 2C)
+    //     post-curve viewport range [-C, 1+C] → [0, 1]. C is in uv,
+    //     not pixels, because barrel distortion is a proportional
+    //     transform – it pushes both axes outward by the same uv
+    //     amount, not the same pixel amount.
+    //
+    //   step 2 (add bezel):  uv = uv * scale + (1 - scale) * 0.5
+    //     scale = 1 + 2 * bezelUV (per axis). Maps [0,1] to
+    //     [-bezelUV, 1+bezelUV] so each side gets exactly bezelUV uv
+    //     worth of plastic, i.e. BEZEL_OUTER_PX pixels.
+    //
+    // Earlier versions tried to clamp / share C across axes when
+    // BEZEL_OUTER_PX was smaller than the curve bulge on the wide
+    // axis. That was wrong: it shifted the picture toward the upper
+    // left whenever the bezel couldn't absorb the full bulge. The
+    // correct behaviour is to ALWAYS undo the curve bulge first, and
+    // then ALWAYS add the requested per-axis bezel. If the bezel is
+    // narrower than the bulge that's a parameter choice, not a
+    // geometry conflict.
+    float2 scale = 1.0 + 2.0 * bezelUV;
+
+    uv = (uv + C) / (1.0 + 2.0 * C);          // step 1, isotropic in uv
+    uv = uv * scale + (1.0 - scale) * 0.5;    // step 2, per-axis bezel
   }
 
   // Snapshot the bezel-space coordinate. `coords` ∈ [0,1] inside the
-  // glass aperture, anywhere outside is plastic. Passed to frameCompose
-  // at the end of main() to do the cool-retro-term-style soft mix
-  // between plastic and glass via the inScreen smoothstep.
+  // glass aperture, anywhere outside is plastic. Reused at the bottom
+  // of main() to compute the bezel + glass composition.
   float2 frameCoords = uv;
 
-  // Plastic early-out. For pixels that are CLEARLY outside the glass
-  // (more than a few pixels from the rim), there's no point running the
-  // full post-fx chain – frameCompose's inScreen mask will be zero
-  // there anyway. We still send these pixels to frameCompose with a
-  // dummy black `screenColor`; inScreen=0 makes the lerp pick pure
-  // plastic regardless of that input.
+  // Plastic early-out. For pixels CLEARLY outside the glass (more than
+  // a few pixels from the rim), there's no point running the full
+  // post-fx chain – the rim mask will be zero there. Run just the
+  // bezel shading and the monitor tonemap, then return.
   //
-  // The width of the "still need post-fx" band is one FRAME_SEAM_PX in
-  // viewport-uv units, plus a safety margin: that way any pixel whose
-  // inScreen value can be > 0 keeps the real post-processed terminal
-  // colour available at the rim.
+  // The "still need post-fx" band is BEZEL_SEAM_PX in viewport-uv
+  // units plus a safety margin: anything inside that band can still
+  // see a non-zero inScreen on the rounded corners.
   {
     float2 res = max(Resolution, float2(1.0, 1.0));
-    float  bandUV = (FRAME_SEAM_PX + 2.0) / min(res.x, res.y);
+    #if ENABLE_BEZEL
+    float  bandPx = BEZEL_SEAM_PX + 2.0;
+    #else
+    // No plastic to draw, but we still keep a small AA band around the
+    // glass rim so the inScreen smoothstep doesn't get cropped.
+    float  bandPx = GLASS_EDGE_SOFT_PX + 2.0;
+    #endif
+    float  bandUV = bandPx / min(res.x, res.y);
     if (uv.x < -bandUV || uv.y < -bandUV ||
         uv.x >  1.0 + bandUV || uv.y >  1.0 + bandUV) {
-      // Pure plastic; screen contribution is masked out by inScreen=0.
-      // Run the same final pipeline (frameCompose -> tonemap) so this
-      // path is exactly equivalent to the slow path with screenColor=0.
-      float3 plastic = frameCompose(float3(0.0, 0.0, 0.0), frameCoords);
+      // Pure plastic (or pure black if BEZEL is disabled).
+      float3 plastic = float3(0.0, 0.0, 0.0);
+      #if ENABLE_BEZEL
+      float distPx   = glassSdfPixels(frameCoords);
+      float inScreen = glassInScreen(distPx);  // ≈ 0 in this region
+      plastic = bezelShade(frameCoords, distPx, inScreen);
+      #endif
       #if ENABLE_TONEMAP
       plastic = tonemap(plastic);
       #endif
@@ -1906,44 +2026,64 @@ float4 main(PSInput pin) : SV_TARGET {
   color = vignette(color, glassuv);
   #endif
 
-  #if ENABLE_BEZEL
-  // Inner-glass vignette, applied in HDR working space so bright text
-  // near the rim retains headroom for the final tonemap. Multiplicative
-  // dim of the glass interior driven by the rounded-rect SDF.
-  color.rgb *= frameInnerVignette(frameCoords);
+  #if ENABLE_BEZEL || ENABLE_GLASS
+  // ---- Final composition: plastic + glass in linear-light HDR ----
+  // The whole virtual scene (glass emission, plastic reflectance,
+  // deep-black seam, ambient leakage, rim reflection) is computed in
+  // linear-light HDR space here, exactly once, and then handed to
+  // the single monitor tonemap below. No half-pixel lives in
+  // display-encoded space.
+  //
+  // We compute SDF and inScreen once and feed both to the GLASS
+  // helpers and the BEZEL shader, so the two sides agree on the
+  // location of the rim pixel-for-pixel.
+  float distPixels = glassSdfPixels(frameCoords);
+  float inScreen   = glassInScreen(distPixels);
+
+  // ---- GLASS side: dome lift + low-frequency haze + inner vignette ----
+  // All three operate on the post-fx terminal `color.rgb` (which is
+  // the screen image so far). Order:
+  //   * Add additive lifts (dome, haze) FIRST so the vignette also
+  //     dims them at the rim and the seam stays clean.
+  //   * Multiplicative inner-rim vignette LAST.
+  float3 glassColor = color.rgb;
+  #if ENABLE_GLASS
+  glassColor += glassDome(frameCoords, inScreen);
+  glassColor += glassHaze(frameCoords, distPixels);
+  glassColor *= glassVignette(distPixels);
   #endif
 
+  // ---- BEZEL side: pure plastic shading driven by the same SDF ----
+  // Computed only when ENABLE_BEZEL is on; otherwise plastic is black
+  // and the bezelGlassMix below collapses to "show glass everywhere".
+  float3 plasticColor = float3(0.0, 0.0, 0.0);
   #if ENABLE_BEZEL
-  // Frame composition (plastic shading + soft mix with the glass) is
-  // done HERE, BEFORE tonemap. Reasoning: the whole image – glass
-  // emission, plastic reflectance, deep-black seam, screen-bias rim
-  // glow – is one virtual scene in linear-light HDR space. The
-  // monitor tonemap that follows is the SINGLE display adaptation
-  // step, applied to the composited scene as a whole. If we did
-  // frameCompose post-tonemap (as before), bright text in the
-  // 1-pixel AA rim would already have been squashed to [0,1] and
-  // would lerp against plastic in display-encoded space – not a
-  // physical alpha blend, just a perceptual one – and any HDR
-  // headroom that EXPOSURE > 1 deposited into glass highlights
-  // would be permanently lost at the rim.
+  plasticColor = bezelShade(frameCoords, distPixels, inScreen);
+  #endif
+
+  // ---- Mix at the rounded-rect rim ----
+  color.rgb = bezelGlassMix(plasticColor, glassColor, inScreen);
+
+  // Alpha contract: plastic is an opaque physical surface (alpha = 1),
+  // glass inherits whatever vignette() / upstream stages set on the
+  // alpha channel. The same lerp factor used for rgb mixes the two so
+  // the AA rim is alpha-correct as well.
   //
-  // frameCompose lerps:
-  //   plastic_LDR (FRAME_COLOR ~0.16, reflectance is physically
-  //                bounded so HDR doesn't matter for it)
-  //   glass_HDR   (post-fx terminal colour, may be > 1.0)
-  // in linear HDR space. inScreen=1 deep inside glass returns the
-  // raw HDR glass; inScreen=0 returns plastic; the 1-px rim band
-  // does a real alpha blend between them.
-  color.rgb = frameCompose(color.rgb, frameCoords);
+  // Without this fix, the slow path returned alpha < 1 across the
+  // whole bezel while the fast plastic early-out returned alpha = 1.
+  // Windows Terminal composites the shader output onto its window
+  // background, so the slow-path bezel pixels picked up the desktop
+  // colour through them and read as a slightly brighter inner ring,
+  // producing a visible "two-tone bezel" with the seam at the
+  // early-out band boundary.
+  color.a = lerp(1.0, color.a, inScreen);
   #endif
 
   #if ENABLE_TONEMAP
   // The single, final display-end mapping from unbounded linear-light
   // HDR back into the [0,1] range. Applied to the composited virtual
   // scene (glass + plastic) as a whole, exactly once, last. This is
-  // the MONITOR's tonemap, not part of the CRT simulation – the CRT's
-  // own non-linearity (phosphor response, gamma) is baked into the
-  // upstream stages.
+  // the MONITOR's tonemap, not part of the CRT simulation.
   color.rgb = tonemap(color.rgb);
   #endif
 
