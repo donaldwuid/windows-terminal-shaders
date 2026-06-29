@@ -282,7 +282,7 @@ float2 transformCurve(float2 uv) {
 //   60   -> thin trim
 //   100  -> default
 //   180  -> chunky old-TV bezel
-#define BEZEL_OUTER_PX          16.0
+#define BEZEL_OUTER_PX          8.0
 
 // Curve-bulge compensation in UV units. Must match how much
 // CURVE_INTENSITY pushes the corners of the glass past the [0,1] uv
@@ -499,7 +499,7 @@ float3 screenAmbientBias(float2 projUV)
 //
 //   BEZEL_REFLECTION_GAIN  Peak additive lift. 0 disables.
 #define BEZEL_REFLECTION_PX     35.0
-#define BEZEL_REFLECTION_GAIN   0.8
+#define BEZEL_REFLECTION_GAIN   1.5
 
 // Plastic shading function. Returns the final BEZEL colour at `coords`.
 // `distPixels` is the precomputed glass SDF in pixels (positive outside
@@ -696,8 +696,8 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
 //                                    deeper (sharp glass interior)
 //                            1.6 -> default (gentle holding then plunge)
 //                            4.0 -> very pronounced "edge only" dip
-#define GLASS_VIGNETTE_PX       100.0
-#define GLASS_VIGNETTE_FLOOR    0.1
+#define GLASS_VIGNETTE_PX       50.0
+#define GLASS_VIGNETTE_FLOOR    0.03
 #define GLASS_VIGNETTE_CURVE    0.2
 
 // Returns the glass dome additive lift at `coords`. inScreen masks
@@ -2108,7 +2108,19 @@ float4 main(PSInput pin) : SV_TARGET {
   #if ENABLE_GLASS
   glassColor += glassDome(frameCoords, inScreen);
   glassColor += glassHaze(frameCoords, distPixels);
-  glassColor *= glassVignette(distPixels);
+  float vigFactor = glassVignette(distPixels);
+  glassColor *= vigFactor;
+  // Drive alpha toward fully opaque as the vignette darkens RGB. On
+  // terminals with transparent backgrounds (Windows Terminal
+  // `opacity < 100` or `useAcrylic: true`) the source `shaderTexture`
+  // has alpha < 1 on the BG pixels and alpha = 1 on TEXT pixels. If we
+  // only dim RGB, the desktop / acrylic behind the window leaks
+  // through those dimmed BG pixels — looking like "vignette darkens
+  // text but not background", when in fact RGB is 0 for both and only
+  // alpha differs. Lerping alpha to 1 in step with the vignette dim
+  // keeps the rim band uniformly black against any compositor
+  // background.
+  color.a = lerp(1.0, color.a, vigFactor);
   #endif
 
   // ---- BEZEL side: pure plastic shading driven by the same SDF ----
