@@ -129,6 +129,7 @@ cbuffer PixelShaderSettings : register(b0) {
 //     BEZEL_REFLECTION_GAIN        rim-glow strength
 //     BEZEL_BLACK_RING_PX          deep-black ring width at the seam (px)
 //     BEZEL_SEAM_PX                ramp-out width past the ring (px)
+//     BEZEL_AO_STRENGTH            AO depth on the seam ramp (0..1+)
 //
 //   GLASS  (faceplate)
 //     GLASS_RADIUS_PX              corner rounding of the glass aperture
@@ -281,7 +282,7 @@ float2 transformCurve(float2 uv) {
 //   60   -> thin trim
 //   100  -> default
 //   180  -> chunky old-TV bezel
-#define BEZEL_OUTER_PX          20.0
+#define BEZEL_OUTER_PX          16.0
 
 // Curve-bulge compensation in UV units. Must match how much
 // CURVE_INTENSITY pushes the corners of the glass past the [0,1] uv
@@ -420,7 +421,7 @@ float3 screenAmbientBias(float2 projUV)
 //   0.20       -> dark grey
 //   0.55       -> 80s beige PC monitor (needs lower NOISE_STRENGTH)
 //   0.85       -> Apple IIc cream
-#define BEZEL_COLOR             float3(0.2, 0.2, 0.2)
+#define BEZEL_COLOR             float3(0.5, 0.5, 0.5)
 
 // === Bezel directional bevel ===
 // Strength of the asymmetric "light from above" shading. 0 = flat
@@ -435,8 +436,29 @@ float3 screenAmbientBias(float2 projUV)
 // At distPixels < BLACK_RING_PX                      -> 0 (ring)
 // At distPixels in [BLACK_RING_PX, +SEAM_PX]         -> 0..1 ramp
 // At distPixels > BLACK_RING_PX + SEAM_PX            -> 1 (full plastic)
-#define BEZEL_BLACK_RING_PX     4.0
-#define BEZEL_SEAM_PX           6.0
+//
+// Tuned for narrow bezels (~20 px): tight ring + dominant ramp gives
+// a visible AO gradient without crowding out the lit-plastic region.
+//   ring 2 + ramp 8 + plastic 10  → AO covers half the bezel.
+#define BEZEL_BLACK_RING_PX     2.0
+#define BEZEL_SEAM_PX           30.0
+
+// AO strength on the seam ramp. The seam mask (0 inside the black
+// ring, 0..1 across the ramp) is mixed with 1.0 by this strength
+// before it modulates plastic shading and reflection. So:
+//   0.0  -> no AO darkening; the ramp does nothing visually
+//          (black ring still pure black because that part is the
+//          smoothstep itself, controlled separately)
+//   0.5  -> half-strength AO; ramp dips plastic to ~50% then recovers
+//   1.0  -> full AO (default); ramp dips plastic to 0 then recovers
+//   1.5  -> over-driven; not physical but sometimes wanted to push
+//          the dark band past plain darkness toward "the bezel
+//          almost vanishes near the rim".
+//
+// Note: this only controls the SEAM RAMP. The pure-black ring itself
+// is set by BEZEL_BLACK_RING_PX (its width); to soften the ring,
+// reduce its width to 0 and rely entirely on the ramp.
+#define BEZEL_AO_STRENGTH       0.8
 
 // === Bezel matte-finish noise ===
 // Static frame noise added on top of the plastic shading.
@@ -462,27 +484,22 @@ float3 screenAmbientBias(float2 projUV)
 // as our blurred screen surrogate – low-frequency only, no crisp text
 // edges, but on a colourful terminal the rim still glows the right hue.
 //
-// Active OUTSIDE the black ring so the embossed seam stays pitch black
-// no matter how bright the screen.
+// IMPORTANT: BEZEL_REFLECTION_PX measures falloff distance FROM THE
+// OUTER EDGE OF THE SEAM RAMP outward. Reflection is also masked by
+// the SAME seamMask that produces the AO ramp at the rim, so the
+// black ring and the seam ramp stay dark even with bright content –
+// reflection only lights plastic past the AO depression.
 //
-// IMPORTANT: BEZEL_REFLECTION_PX is the smoothstep FALLOFF DISTANCE
-// from the outer edge of the black ring. Reflection reaches 0 at
-// distance ≈ BEZEL_REFLECTION_PX past the ring. If this is smaller
-// than BEZEL_OUTER_PX, the OUTER strip of plastic gets no reflection
-// and reads as a "second, darker bezel layer" beyond the lit-rim
-// region. To avoid that two-tone look set BEZEL_REFLECTION_PX to at
-// least BEZEL_OUTER_PX, ideally 1.5–2× so the reflection hasn't
-// fallen below ~30–50% by the time it reaches the viewport edge.
-//
-//   80  → cool-retro-term-style tight rim glow that DOES end before
-//          the viewport edge if BEZEL_OUTER_PX is large
-//   200 → default for BEZEL_OUTER_PX=100, gives ~50% reflection at
-//          the viewport edge so plastic looks uniform
-//   400 → reflection essentially constant across the bezel
+// Tuning relative to BEZEL_OUTER_PX − (BLACK_RING + SEAM):
+//   ≈ lit-plastic width × 1.5..2  →  smooth full-width glow
+//   ≈ lit-plastic width           →  reflection halves at the edge
+//   << lit-plastic width          →  glow concentrated near the seam,
+//                                     outer plastic dark (use this if
+//                                     you want a visible rim hotspot)
 //
 //   BEZEL_REFLECTION_GAIN  Peak additive lift. 0 disables.
-#define BEZEL_REFLECTION_PX     100.0
-#define BEZEL_REFLECTION_GAIN   0.6
+#define BEZEL_REFLECTION_PX     35.0
+#define BEZEL_REFLECTION_GAIN   0.8
 
 // Plastic shading function. Returns the final BEZEL colour at `coords`.
 // `distPixels` is the precomputed glass SDF in pixels (positive outside
@@ -515,15 +532,45 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
     smoothstep(-seamWidth, seamWidth, (1.0 - coords.x) - coords.y)
   );
 
-  // Asymmetric "light from above" weights: top dimmest contribution,
-  // bottom full, sides mid.
-  float frameShadow = (e * 0.66 + w * 0.66 + n * 0.33 + s * 1.00);
+  // Pure-geometric seam ramp: 0 inside the black ring, 0..1 across
+  // the seam ramp, 1 beyond. This is the SINGLE source of truth for
+  // "how dark is this pixel because of the rim seam"; both the
+  // directional shadow AND the rim reflection multiply by it, so the
+  // AO-style depression at the rim never gets lit back up by the
+  // reflection.
+  //
+  // Distance metric: L∞ (Chebyshev / square box), NOT the rounded-rect
+  // Euclidean SDF used for `inScreen`. The bezel is a flat square
+  // frame, so its AO contour lines should be square (parallel to the
+  // viewport edges, sharp 90° corners); using the rounded-rect SDF
+  // would make the AO arcs follow the glass corner radius and bow
+  // inward at the four corners – which doesn't match "flat plastic
+  // sitting next to a curved-corner aperture" physically. Each axis
+  // independently measures distance from the glass rectangle, then
+  // we take the max for the box distance.
+  //
+  // (`inScreen` and the AA rim mask still use the rounded-rect
+  // Euclidean SDF because the GLASS itself has rounded corners; only
+  // the bezel's AO geometry is square.)
+  float2 distAxis = max(abs(coords - 0.5) - 0.5, float2(0.0, 0.0)) * Resolution;
+  float  distBox  = max(distAxis.x, distAxis.y);
+  // Raw seam mask: 0 inside the black ring, 0..1 across the ramp,
+  // 1 beyond. This is the geometric AO depth.
+  float seamRaw  = smoothstep(BEZEL_BLACK_RING_PX,
+                              BEZEL_BLACK_RING_PX + BEZEL_SEAM_PX,
+                              distBox);
+  // Apply BEZEL_AO_STRENGTH: 1.0 = full AO (raw mask), 0.0 = no AO
+  // (mask flat at 1). Mixing with 1.0 blends seamRaw toward "no
+  // darkening" without changing the BLACK_RING extent — the black
+  // ring is geometric (BEZEL_BLACK_RING_PX wide) and stays as long
+  // as that width is non-zero. Strength only controls the depth of
+  // the seam ramp's plastic-darkening contribution.
+  float seamMask = lerp(1.0, seamRaw, BEZEL_AO_STRENGTH);
 
-  // Two-piece seam ramp: 0 inside the black ring, 0..1 across the
-  // seam ramp, 1 beyond.
-  frameShadow *= smoothstep(BEZEL_BLACK_RING_PX,
-                            BEZEL_BLACK_RING_PX + BEZEL_SEAM_PX,
-                            distPixels);
+  // Asymmetric "light from above" weights: top dimmest contribution,
+  // bottom full, sides mid. Multiplied by seamMask so the rim is dark
+  // by geometry first, lit by direction second.
+  float frameShadow = (e * 0.66 + w * 0.66 + n * 0.33 + s * 1.00) * seamMask;
 
   // Optional taste-tuning of the directional contribution.
   frameShadow = lerp(1.0, frameShadow, BEZEL_DIRECTIONAL_GAIN);
@@ -539,16 +586,27 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
   // stays 0.
   tint *= 1.0 + (bias - 0.5) * 2.0 * BEZEL_BIAS_GAIN;
 
-  // Additive rim reflection, masked to the bezel side and starting at
-  // the outer edge of the black ring.
-  float reflectStart  = BEZEL_BLACK_RING_PX;
-  float reflectEnd    = BEZEL_BLACK_RING_PX + BEZEL_REFLECTION_PX;
-  float reflectFalloff = (1.0 - smoothstep(reflectStart, reflectEnd,
-                                           max(distPixels, 0.0)))
-                       * smoothstep(reflectStart, reflectStart + 2.0,
-                                    max(distPixels, 0.0));
+  // Additive rim reflection. Two factors:
+  //   * outer falloff: smoothstep over BEZEL_REFLECTION_PX – the
+  //     reflection peaks at the seam-ramp's outer edge and fades over
+  //     this distance.
+  //   * seamMask: the SAME geometric "depth into plastic" ramp that
+  //     darkens frameShadow. Multiplying it in here ensures the
+  //     reflection respects the AO at the rim instead of painting
+  //     over it. Result: the deep-black ring + seam ramp stay dark
+  //     no matter how bright the screen content gets, while the
+  //     plastic just past the seam picks up the rim glow.
+  //
+  // Falloff distance also uses the L∞ box metric (distBox), same as
+  // seamMask: a flat plastic frame's reflective falloff goes parallel
+  // to its outer edge, with sharp 90° corners — not arcs that follow
+  // the glass radius.
+  float reflectFalloff = 1.0 - smoothstep(0.0, BEZEL_REFLECTION_PX,
+                                          max(distBox - BEZEL_BLACK_RING_PX
+                                              - BEZEL_SEAM_PX, 0.0));
   float plasticMask = 1.0 - inScreen;
-  tint += bias * (BEZEL_REFLECTION_GAIN * reflectFalloff * plasticMask);
+  tint += bias * (BEZEL_REFLECTION_GAIN * reflectFalloff
+                  * seamMask * plasticMask);
 
   // Matte-finish noise.
   float noise = frameNoise(coords * Resolution) - 0.5;
@@ -639,8 +697,8 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
 //                            1.6 -> default (gentle holding then plunge)
 //                            4.0 -> very pronounced "edge only" dip
 #define GLASS_VIGNETTE_PX       100.0
-#define GLASS_VIGNETTE_FLOOR    0.7
-#define GLASS_VIGNETTE_CURVE    1.5
+#define GLASS_VIGNETTE_FLOOR    0.1
+#define GLASS_VIGNETTE_CURVE    0.2
 
 // Returns the glass dome additive lift at `coords`. inScreen masks
 // it to the glass interior.
