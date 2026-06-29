@@ -671,8 +671,8 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
 //                      0.0 -> uniform across the glass
 //                      1.0 -> default (peak in centre, 0 at rim)
 //                      2.0 -> tight central concentration only
-#define GLASS_HAZE_GAIN         0.05
-#define GLASS_HAZE_DOME         1.0
+#define GLASS_HAZE_GAIN         0.08
+#define GLASS_HAZE_DOME         2.0
 
 // === Glass inner-rim vignette ===
 // Multiplicative dim of the glass interior near the rim. Shares the
@@ -782,7 +782,7 @@ float3 bezelGlassMix(float3 plasticColor, float3 glassColor, float inScreen)
 // To emulate a multi-level bloom (pyramid) we sum two such blurs – a
 // narrow "core" and a wide "halo". This approximates the sum of a mip
 // chain's contributions without ever taking sparse samples.
-#define BLOOM_THRESHOLD         0.05   // luminance below this contributes nothing. cool-retro-term uses no prefilter at all because the terminal background is black; we keep a tiny floor so pure black stays pure.
+#define BLOOM_THRESHOLD         0.2   // luminance below this contributes nothing. cool-retro-term uses no prefilter at all because the terminal background is black; we keep a tiny floor so pure black stays pure.
 #define BLOOM_SOFT_KNEE         0.5    // 0 = hard threshold, 1 = very soft
 #define BLOOM_INTENSITY         3.5    // overall bloom strength
 #define BLOOM_CORE_SIGMA        2.0    // narrow Gaussian sigma, in PIXELS
@@ -1740,7 +1740,7 @@ float4 vignette(float4 color, float2 uv)
 // Typical EXPOSURE range: 1.0 .. 1.8. Past that you're in "overdrive"
 // territory and you'll see the tonemap desaturate highlights (which is
 // physically correct, but can make white text look creamy).
-#define BRIGHTNESS_EXPOSURE     1.6
+#define BRIGHTNESS_EXPOSURE     1.0
 #define BRIGHTNESS_LIFT         0.02
 
 float3 brightness(float3 color)
