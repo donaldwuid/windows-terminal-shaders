@@ -342,14 +342,23 @@ float frameNoise(float2 v)
 // frequency. Lives in the shared block because deactivating either
 // half shouldn't cost the other half its data source.
 //
-// The grid resolution is fixed at 8×8 here. (Earlier versions made it
-// configurable; in practice 8 hits a good balance and exposing it as
-// a knob added little.) If you want a different coverage, change the
-// constant in both functions.
+// SCREEN_BIAS_GRID controls the resolution of this grid (NxN cells
+// covering the whole screen).
+//   4   -> very coarse, blocky colour patches; cheapest
+//   8   -> default; good balance of locality vs. cost
+//   16  -> finer hue tracking near rim/haze, ~4x more samples
+//   32  -> phosphor-veil-like detail in the bias source; ~16x cost
+// Cost: each pixel that calls screenAmbientBias() does 4 * 5 = 20
+// texture samples (4 corner cells, 5 taps each). At GRID=32 the per-
+// pixel cost is unchanged — what grows is the number of *distinct*
+// regions across the screen, not the work done at any one pixel. So
+// raising this is essentially free at runtime; the only effect is
+// finer spatial frequency in the bias signal.
+#define SCREEN_BIAS_GRID        32
 
 float3 screenRegionColour(int gx, int gy)
 {
-  const int N = 8;
+  const int N = SCREEN_BIAS_GRID;
   float inv = 1.0 / (float)N;
   float2 cellMid = (float2((float)gx, (float)gy) + 0.5) * inv;
 
@@ -373,7 +382,7 @@ float3 screenRegionColour(int gx, int gy)
 // don't show up.
 float3 screenAmbientBias(float2 projUV)
 {
-  const float N = 8.0;
+  const float N = (float)SCREEN_BIAS_GRID;
   float2 g = projUV * N - 0.5;
   float2 g0 = floor(g);
   float2 t  = saturate(g - g0);
@@ -389,6 +398,67 @@ float3 screenAmbientBias(float2 projUV)
   float3 c01 = screenRegionColour(x0, y1);
   float3 c11 = screenRegionColour(x1, y1);
   return lerp(lerp(c00, c10, ts.x), lerp(c01, c11, ts.x), ts.y);
+}
+
+// Depth-integrated screen bias for rim reflection. Instead of reading
+// a single point on the screen boundary (edge column / row), take
+// several taps starting from the nearest boundary point and moving
+// INWARD along the surface normal, then weight-average them. This
+// approximates the "form factor" a real emitter–receiver pair would
+// see: the plastic point receives light from the full visible strip
+// of screen, not just the closest 1 px, and the deeper strips
+// contribute with diminishing weight.
+//
+// Every depth tap ALSO does a 3-point average along the TANGENT
+// (parallel to the boundary) direction, using a fixed
+// ±tangentSpreadUV width regardless of depth. This is the primary
+// knob that fights the high-frequency "one bright spot per terminal
+// row" look — the shallowest tap has the highest depth weight, so
+// if it samples a single point the whole reflection reads sharp no
+// matter what deeper taps do. Making the tangent width constant
+// across depth ensures even the near-boundary read is a soft strip.
+// Set tangentSpreadUV = 0 to disable and get point taps.
+//
+// projUV        the boundary landing point (usually saturate(coords))
+// normalUV      unit vector pointing FROM boundary INTO the screen
+// spreadUV      how far the deepest tap reaches along the normal, UV
+// falloff       exponent on (1-t) depth weight (bigger = tighter to
+//               boundary; smaller = distant strips contribute more).
+// tangentSpreadUV   tangent (along-boundary) half-width applied to
+//               EVERY depth tap. 0 collapses to point taps.
+float3 screenBiasIntegrated(float2 projUV, float2 normalUV,
+                            float spreadUV, float falloff,
+                            float tangentSpreadUV)
+{
+  // Tangent = 90° rotation of the normal. In UV space this is the
+  // "along the boundary" direction.
+  float2 tangent = float2(-normalUV.y, normalUV.x);
+
+  const int DEPTH_TAPS = 4;
+  float3 acc = 0.0;
+  float  wSum = 0.0;
+  [unroll]
+  for (int i = 0; i < DEPTH_TAPS; ++i)
+  {
+    float t = (float)i / (float)(DEPTH_TAPS - 1);
+    float depthW = pow(1.0 - t, falloff);
+    // Tangent width is CONSTANT across depths so the shallowest tap
+    // (highest depth weight) is also a soft strip, not a single point.
+    float tw = tangentSpreadUV;
+    float2 base = projUV + normalUV * (t * spreadUV);
+
+    // Triangular tangent weights (0.25, 0.5, 0.25). Sums to 1 so
+    // depthW alone controls each depth's total contribution.
+    float2 pC = saturate(base);
+    float2 pL = saturate(base - tangent * tw);
+    float2 pR = saturate(base + tangent * tw);
+    float3 tapC = screenAmbientBias(pC) * 0.5;
+    float3 tapL = screenAmbientBias(pL) * 0.25;
+    float3 tapR = screenAmbientBias(pR) * 0.25;
+    acc  += (tapC + tapL + tapR) * depthW;
+    wSum += depthW;
+  }
+  return acc / max(wSum, 1e-5);
 }
 
 
@@ -498,8 +568,67 @@ float3 screenAmbientBias(float2 projUV)
 //                                     you want a visible rim hotspot)
 //
 //   BEZEL_REFLECTION_GAIN  Peak additive lift. 0 disables.
-#define BEZEL_REFLECTION_PX     35.0
-#define BEZEL_REFLECTION_GAIN   1.5
+#define BEZEL_REFLECTION_PX     30.0
+#define BEZEL_REFLECTION_GAIN   8.0
+
+// === Rim reflection depth integration ===
+// The reflection colour at each plastic pixel is not read from a
+// single point on the screen boundary — that would make the rim
+// mirror only the outermost row/column of the terminal (visually
+// stiff and high-frequency: e.g. one blue character right at the
+// edge would paint a disproportionately blue spot on the plastic
+// next to it). Instead we take several taps starting at the nearest
+// boundary point and marching INWARD along the local surface
+// normal, then weight-average them. This approximates the form-
+// factor a real emitter/receiver pair would see: the plastic
+// integrates light over a strip of visible screen, weighted by how
+// much of that strip is "seen" from the plastic point.
+//
+//   BEZEL_REFLECTION_DEPTH_UV
+//                          How far inward the deepest tap reaches, in
+//                          UV units of the glass aperture. 0 collapses
+//                          back to the old single-point sampling.
+//                            0.00 -> off (edge-only, high frequency)
+//                            0.08 -> subtle depth mix, colour at edge
+//                                    still dominates
+//                            0.15 -> default, plastic reflects ~15% of
+//                                    the visible width at low weight
+//                            0.30 -> broad integration, reads more like
+//                                    an ambient hue than a reflection
+//   BEZEL_REFLECTION_FALLOFF
+//                          Exponent on the (1-t) tap weight. Controls
+//                          how the influence decays with depth:
+//                            1.0 -> linear (softest, deepest strips
+//                                   still contribute meaningfully)
+//                            2.0 -> default, quadratic; feels
+//                                   physically motivated (form factor
+//                                   goes ~1/r^2)
+//                            4.0 -> tight, mostly the edge with a
+//                                   whiff of interior depth
+//                            8.0 -> almost the old single-point
+//                                   behaviour
+//   BEZEL_REFLECTION_TANGENT_UV
+//                          How WIDE the deepest tap's tangent (along-
+//                          the-boundary) sampling reaches, in UV.
+//                          Physically this is what makes distant
+//                          strips contribute with LOWER SPATIAL
+//                          FREQUENCY: the shallowest tap is a single
+//                          point (crisp), the deepest tap averages
+//                          across a ±TANGENT_UV strip (blurry). Set
+//                          to 0 to disable and get pure depth
+//                          integration (constant frequency across
+//                          depth).
+//                            0.00 -> disabled (constant frequency,
+//                                    old behaviour)
+//                            0.05 -> subtle, deepest tap blurs across
+//                                    a ~10% wide strip
+//                            0.15 -> default, deepest tap becomes a
+//                                    soft wash over a 30%-wide arc
+//                            0.30 -> very smeared far taps, near the
+//                                    "distant emitter" limit
+#define BEZEL_REFLECTION_DEPTH_UV     0.3
+#define BEZEL_REFLECTION_FALLOFF      1.0
+#define BEZEL_REFLECTION_TANGENT_UV   0.3
 
 // Plastic shading function. Returns the final BEZEL colour at `coords`.
 // `distPixels` is the precomputed glass SDF in pixels (positive outside
@@ -578,13 +707,43 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
   // Plastic = base colour × shadow.
   float3 tint = BEZEL_COLOR * frameShadow;
 
-  // Compute screen-bias once; reused for tint + reflection.
+  // Compute screen-bias once for the multiplicative HUE TINT. This
+  // stays a single-point read: tint is a very subtle hue shift and
+  // making it depth-integrated would just wash it out.
   float3 bias = screenAmbientBias(saturate(coords));
 
   // Multiplicative bias hue shift. Applied AFTER the seam ramp so the
   // black ring stays black: tint is already 0 there, so any multiply
   // stays 0.
   tint *= 1.0 + (bias - 0.5) * 2.0 * BEZEL_BIAS_GAIN;
+
+  // Depth-integrated screen bias for the rim REFLECTION. See the
+  // documentation on BEZEL_REFLECTION_DEPTH_UV / _FALLOFF above for
+  // the physical motivation. Rather than painting the plastic with
+  // the single closest boundary pixel (edge-only, high frequency,
+  // reads as "the outermost row of characters is a magic mirror"),
+  // we march a few taps INTO the screen along the local normal and
+  // take a weighted average.
+  //
+  // Normal direction: point from the boundary landing point back
+  // toward the screen centre. `saturate(coords)` snaps a plastic
+  // pixel to its closest boundary point; `(0.5 - saturate(coords))`
+  // then points inward. Normalise it so the DEPTH_UV knob is in
+  // uniform UV distance regardless of which side of the frame we're
+  // on. When the plastic pixel is INSIDE the glass (shouldn't happen
+  // in practice, but keeps the function total) `dir` collapses to 0
+  // and the tap loop just re-reads the boundary point four times.
+  float3 reflectBias;
+  {
+    float2 boundary = saturate(coords);
+    float2 dir      = float2(0.5, 0.5) - boundary;
+    float  dlen     = length(dir);
+    float2 normalUV = (dlen > 1e-5) ? dir / dlen : float2(0.0, 0.0);
+    reflectBias = screenBiasIntegrated(boundary, normalUV,
+                                       BEZEL_REFLECTION_DEPTH_UV,
+                                       BEZEL_REFLECTION_FALLOFF,
+                                       BEZEL_REFLECTION_TANGENT_UV);
+  }
 
   // Additive rim reflection. Two factors:
   //   * outer falloff: smoothstep over BEZEL_REFLECTION_PX – the
@@ -605,8 +764,8 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
                                           max(distBox - BEZEL_BLACK_RING_PX
                                               - BEZEL_SEAM_PX, 0.0));
   float plasticMask = 1.0 - inScreen;
-  tint += bias * (BEZEL_REFLECTION_GAIN * reflectFalloff
-                  * seamMask * plasticMask);
+  tint += reflectBias * (BEZEL_REFLECTION_GAIN * reflectFalloff
+                         * seamMask * plasticMask);
 
   // Matte-finish noise.
   float noise = frameNoise(coords * Resolution) - 0.5;
@@ -671,8 +830,8 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
 //                      0.0 -> uniform across the glass
 //                      1.0 -> default (peak in centre, 0 at rim)
 //                      2.0 -> tight central concentration only
-#define GLASS_HAZE_GAIN         0.08
-#define GLASS_HAZE_DOME         2.0
+#define GLASS_HAZE_GAIN         0.03
+#define GLASS_HAZE_DOME         1.0
 
 // === Glass inner-rim vignette ===
 // Multiplicative dim of the glass interior near the rim. Shares the
@@ -786,8 +945,8 @@ float3 bezelGlassMix(float3 plasticColor, float3 glassColor, float inScreen)
 #define BLOOM_SOFT_KNEE         0.5    // 0 = hard threshold, 1 = very soft
 #define BLOOM_INTENSITY         3.5    // overall bloom strength
 #define BLOOM_CORE_SIGMA        2.0    // narrow Gaussian sigma, in PIXELS
-#define BLOOM_HALO_SIGMA        8.0    // wide Gaussian sigma, in PIXELS
-#define BLOOM_HALO_WEIGHT       0.8    // how much the wide halo contributes vs. core
+#define BLOOM_HALO_SIGMA        4.0    // wide Gaussian sigma, in PIXELS
+#define BLOOM_HALO_WEIGHT       0.6    // how much the wide halo contributes vs. core
 #define BLOOM_DIRECTIONS        16      // 1D-Gaussian rays averaged for isotropy
                                        // (4 = cheaper but slight "X" bias;
                                        //  8 = visually circular; 16 = overkill)
@@ -1183,7 +1342,7 @@ float3 tint(float3 color)
 #if ENABLE_TINT
 #define BLACKLEVEL_FLOOR        (TINT_COLOR / 40)
 #else
-#define BLACKLEVEL_FLOOR        float3(0.05, 0.05, 0.05)
+#define BLACKLEVEL_FLOOR        float3(0.02, 0.02, 0.02)
 #endif
 
 // Equivalent to the old  `saturate(c - F) + F`  formulation for c in
@@ -2024,7 +2183,39 @@ float4 main(PSInput pin) : SV_TARGET {
   // end.
   color.rgb = brightness(color.rgb);
   #endif
-   
+
+  #if ENABLE_REFRESHLINE
+  // Drive the refresh-line sweep from the curve-space uv so the bright
+  // band follows the glass curvature (the beam scans the curved surface,
+  // so its instantaneous row is a U-shaped arc, not a flat horizontal
+  // line across the text area).
+  //
+  // Placed BEFORE bloom because the refresh line is the beam itself
+  // hitting phosphor: its bright ridge should feed into bloom (a
+  // brighter beam produces more halation) rather than be painted on
+  // top of an already-bloomed image.
+  color.rgb = refreshLines(color.rgb, curveuv);
+  #endif
+
+  #if ENABLE_CRT_MASK
+  // Unified scanline + phosphor-stripe mask. Driven from CURVE-SPACE uv
+  // so both the horizontal and vertical hairlines ride the glass bulge
+  // automatically. Grid pitch is in PHYSICAL PIXELS (not terminal
+  // cells), so every terminal pixel ends up framed by a few dark
+  // hairlines on all four sides – the classic CRT "rice grain in a
+  // black box" look. Tune MASK_ROW_PITCH / MASK_COL_PITCH for grain
+  // size; MASK_LINE_WIDTH / MASK_DARKNESS for line prominence.
+  //
+  // Placed BEFORE bloom (and phosphor veil) because a real CRT's
+  // shadow mask sits BETWEEN the electron gun and the phosphor — it
+  // shapes the beam BEFORE the phosphor glows. Once the phosphor is
+  // lit, its light diffuses through the faceplate glass and past the
+  // mask, so bloom / haze should see the already-masked beam and
+  // spread naturally around each grain rather than have their halo
+  // sliced by a per-pixel grid applied afterwards.
+  color.rgb *= crtMask(pin.uv);
+  #endif
+
   #if ENABLE_BLOOM
   color.rgb = bloom(color.rgb, uv);
   #endif
@@ -2034,42 +2225,23 @@ float4 main(PSInput pin) : SV_TARGET {
   // very wide sigma -> the tube looks hazy, not blown out.
   color.rgb = phosphorVeil(color.rgb, uv);
   #endif
-  
+
   #if ENABLE_BLUR
   color.rgb = blur(color.rgb, uv);
   #endif
-  
+
   #if ENABLE_GRAYSCALE
   color.rgb = grayscale(color.rgb);
   #endif
-  
+
   #if ENABLE_BLACKLEVEL
   color.rgb = blacklevel(color.rgb);
   #endif
-  
-  #if ENABLE_REFRESHLINE
-  // Drive the refresh-line sweep from the curve-space uv so the bright
-  // band follows the glass curvature (the beam scans the curved surface,
-  // so its instantaneous row is a U-shaped arc, not a flat horizontal
-  // line across the text area).
-  color.rgb = refreshLines(color.rgb, curveuv);
-  #endif
-  
-  #if ENABLE_CRT_MASK
-  // Unified scanline + phosphor-stripe mask. Driven from CURVE-SPACE uv
-  // so both the horizontal and vertical hairlines ride the glass bulge
-  // automatically. Grid pitch is in PHYSICAL PIXELS (not terminal
-  // cells), so every terminal pixel ends up framed by a few dark
-  // hairlines on all four sides – the classic CRT "rice grain in a
-  // black box" look. Tune MASK_ROW_PITCH / MASK_COL_PITCH for grain
-  // size; MASK_LINE_WIDTH / MASK_DARKNESS for line prominence.
-  color.rgb *= crtMask(pin.uv);
-  #endif
-  
+
   #if ENABLE_TINT
   color.rgb = tint(color.rgb);
   #endif
-  
+
   #if ENABLE_GRAIN
   color.rgb = grain(color.rgb, uv);
   #endif
