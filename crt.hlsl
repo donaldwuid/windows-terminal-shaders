@@ -29,7 +29,6 @@ cbuffer PixelShaderSettings : register(b0) {
 #define ENABLE_CHROMA           1   // radial chromatic aberration + fixed RGB convergence offsets
 #define ENABLE_BLOOM            1
 #define ENABLE_PHOSPHOR_VEIL    1   // extra ultra-wide low-threshold bloom ("phosphor haze")
-#define ENABLE_BLUR             1
 #define ENABLE_GRAYSCALE        0
 #define ENABLE_BLACKLEVEL       1
 #define ENABLE_REFRESHLINE      0
@@ -134,7 +133,6 @@ cbuffer PixelShaderSettings : register(b0) {
 //   GLASS  (faceplate)
 //     GLASS_RADIUS_PX              corner rounding of the glass aperture
 //     GLASS_EDGE_SOFT_PX           rim AA softening (px)
-//     GLASS_DOME_GAIN              parabolic curved-faceplate ambient
 //     GLASS_HAZE_GAIN              ultra-low-frequency content bloom
 //     GLASS_HAZE_DOME              haze-dome shape exponent
 //     GLASS_VIGNETTE_PX            inner-rim dimming band width (px)
@@ -158,7 +156,6 @@ cbuffer PixelShaderSettings : register(b0) {
 //     VEIL_SIGMA                   phosphor-haze sigma (px)
 //     VEIL_WEIGHT                  phosphor-haze strength
 //     VEIL_DIRECTIONS              veil isotropy budget
-//     BLUR_MULTIPLIER / STRENGTH / OFFSET    soft uniform smear
 //     BLACKLEVEL_FLOOR             black is never pure black
 //     REFRESHLINE_*                beam-sweep effect (multiple knobs)
 //     MASK_ROW_PITCH / COL_PITCH   scanline + phosphor grid pitch (px)
@@ -626,8 +623,8 @@ float3 screenBiasIntegrated(float2 projUV, float2 normalUV,
 //                                    soft wash over a 30%-wide arc
 //                            0.30 -> very smeared far taps, near the
 //                                    "distant emitter" limit
-#define BEZEL_REFLECTION_DEPTH_UV     0.3
-#define BEZEL_REFLECTION_FALLOFF      1.0
+#define BEZEL_REFLECTION_DEPTH_UV     0.2
+#define BEZEL_REFLECTION_FALLOFF      2.0
 #define BEZEL_REFLECTION_TANGENT_UV   0.3
 
 // Plastic shading function. Returns the final BEZEL colour at `coords`.
@@ -780,13 +777,10 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
 // =========================================================================
 // GLASS — the faceplate of the simulated CRT.
 //
-// Independent of ENABLE_BEZEL. Three terms, all driven from the same
+// Independent of ENABLE_BEZEL. Two terms, both driven from the same
 // rounded-rect SDF the bezel uses, so the glass and the bezel
 // automatically agree on where the rim is:
 //
-//   * DOME (glassDome)       Subtle additive parabolic lift suggesting
-//                             a curved faceplate catching ambient light.
-//                             Centre-bright, edge-zero, additive.
 //   * HAZE (glassHaze)       Ultra-low-frequency content-aware lift
 //                             from the 8×8 screen-bias grid. Reads as
 //                             both wide bloom AND content-aware black-
@@ -800,17 +794,8 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
 //                             glass→ring→plastic transition reads as
 //                             one continuous curve.
 //
-// All three operate in HDR working space (called BEFORE the final
-// monitor tonemap in main()).
-
-// === Glass dome lift ===
-// Parabolic peak in the centre of the glass that fades to 0 at the rim.
-// cool-retro-term composites the dome onto the screen at low alpha so
-// its visual contribution is modest – we follow that.
-//   0.00 -> off
-//   0.05 -> default (subtle, only really visible on dark backgrounds)
-//   0.20 -> obvious bright-centre spotlight
-#define GLASS_DOME_GAIN         0.05
+// Both operate in HDR working space (called BEFORE the final monitor
+// tonemap in main()).
 
 // === Glass haze (ultra-low-frequency screen bloom) ===
 // Additive lift from the 8×8 screen-bias grid, dome-shaped so the
@@ -830,7 +815,7 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
 //                      0.0 -> uniform across the glass
 //                      1.0 -> default (peak in centre, 0 at rim)
 //                      2.0 -> tight central concentration only
-#define GLASS_HAZE_GAIN         0.03
+#define GLASS_HAZE_GAIN         0.0
 #define GLASS_HAZE_DOME         1.0
 
 // === Glass inner-rim vignette ===
@@ -858,15 +843,6 @@ float3 bezelShade(float2 coords, float distPixels, float inScreen)
 #define GLASS_VIGNETTE_PX       50.0
 #define GLASS_VIGNETTE_FLOOR    0.03
 #define GLASS_VIGNETTE_CURVE    0.2
-
-// Returns the glass dome additive lift at `coords`. inScreen masks
-// it to the glass interior.
-float3 glassDome(float2 coords, float inScreen)
-{
-  float prodTerm = coords.x * coords.y * (1.0 - coords.x) * (1.0 - coords.y);
-  float dome     = sqrt(saturate(prodTerm * 25.0)) * inScreen;
-  return float3(dome, dome, dome) * GLASS_DOME_GAIN;
-}
 
 // Returns the glass haze additive lift at `coords`. distPixels is the
 // precomputed glass SDF; the helper only adds energy inside the glass.
@@ -943,10 +919,10 @@ float3 bezelGlassMix(float3 plasticColor, float3 glassColor, float inScreen)
 // chain's contributions without ever taking sparse samples.
 #define BLOOM_THRESHOLD         0.2   // luminance below this contributes nothing. cool-retro-term uses no prefilter at all because the terminal background is black; we keep a tiny floor so pure black stays pure.
 #define BLOOM_SOFT_KNEE         0.5    // 0 = hard threshold, 1 = very soft
-#define BLOOM_INTENSITY         3.5    // overall bloom strength
+#define BLOOM_INTENSITY         1.5    // overall bloom strength
 #define BLOOM_CORE_SIGMA        2.0    // narrow Gaussian sigma, in PIXELS
-#define BLOOM_HALO_SIGMA        4.0    // wide Gaussian sigma, in PIXELS
-#define BLOOM_HALO_WEIGHT       0.6    // how much the wide halo contributes vs. core
+#define BLOOM_HALO_SIGMA        16.0    // wide Gaussian sigma, in PIXELS
+#define BLOOM_HALO_WEIGHT       0.8    // how much the wide halo contributes vs. core
 #define BLOOM_DIRECTIONS        16      // 1D-Gaussian rays averaged for isotropy
                                        // (4 = cheaper but slight "X" bias;
                                        //  8 = visually circular; 16 = overkill)
@@ -1170,55 +1146,6 @@ float3 phosphorVeil(float3 color, float2 uv)
 
   // Additive – tonemap clamps at the end.
   return color + acc * VEIL_WEIGHT;
-}
-#endif
-
-#if ENABLE_BLUR
-// Cheap separable-ish soft blur, mixed back into the original. Adds a
-// small smear that softens text edges without going through the full
-// bloom pipeline.
-//   BLUR_OFFSET     spacing between neighbouring taps, in uv units.
-//   BLUR_STRENGTH   how much of the blur is mixed back in.
-//   BLUR_MULTIPLIER overall gain on the blurred copy before mixing.
-#define BLUR_MULTIPLIER         1.05
-#define BLUR_STRENGTH           0.2
-#define BLUR_OFFSET             0.003
-
-static const float blurWeights[9]={0.0, 0.092, 0.081, 0.071, 0.061, 0.051, 0.041, 0.031, 0.021};
-
-float3 blurH(float3 c, float2 uv)
-{
-  float3 screen =
-    shaderTexture.Sample(samplerState, uv).rgb * 0.102;
-  [unroll]
-  for (int i = 1; i < 9; i++) screen +=
-    shaderTexture.Sample(samplerState, uv + float2( i * BLUR_OFFSET, 0)).rgb * blurWeights[i];
-  [unroll]
-  for (int j = 1; j < 9; j++) screen +=
-    shaderTexture.Sample(samplerState, uv + float2(-j * BLUR_OFFSET, 0)).rgb * blurWeights[j];
-  return screen * BLUR_MULTIPLIER;
-}
-
-float3 blurV(float3 c, float2 uv)
-{
-  float3 screen =
-    shaderTexture.Sample(samplerState, uv).rgb * 0.102;
-  [unroll]
-  for (int i = 1; i < 9; i++) screen +=
-    shaderTexture.Sample(samplerState, uv + float2(0,  i * BLUR_OFFSET)).rgb * blurWeights[i];
-  [unroll]
-  for (int j = 1; j < 9; j++) screen +=
-    shaderTexture.Sample(samplerState, uv + float2(0, -j * BLUR_OFFSET)).rgb * blurWeights[j];
-  return screen * BLUR_MULTIPLIER;
-}
-
-float3 blur(float3 color, float2 uv)
-{
-  float3 blur = (blurH(color, uv) + blurV(color, uv)) / 2 - color;
-  float3 blur_mask = blur * BLUR_STRENGTH;
-  //return blur_mask;
-  // No saturate: tonemap at the end is the single clamp point.
-  return color + blur_mask;
 }
 #endif
 
@@ -1556,8 +1483,8 @@ float3 refreshLines(float3 color, float2 uv)
 //                     1.0 = hairlines are pure black.
 #define MASK_ROW_PITCH          4.0
 #define MASK_COL_PITCH          4.0
-#define MASK_LINE_WIDTH         2.5
-#define MASK_DARKNESS           0.5
+#define MASK_LINE_WIDTH         2.0
+#define MASK_DARKNESS           0.7
 
 // Distance-to-grid mask. Returns a multiplier in [1 - MASK_DARKNESS, 1]:
 //   1.0                    -> bright centre of a grain
@@ -1654,12 +1581,12 @@ float crtMask(float2 uv)
 //                    stays pixel-perfect even with high RADIAL.
 //   CHROMA_CONV_R/G/B : constant per-channel pixel offsets. G=(0,0)
 //                    is the reference; R and B fringe symmetrically.
-#define CHROMA_RADIAL           2.0
+#define CHROMA_RADIAL           1.5
 #define CHROMA_FALLOFF          1.0
-#define CHROMA_CENTER_DEAD      0.2
-#define CHROMA_CONV_R           float2( 0.4,  0.2)
+#define CHROMA_CENTER_DEAD      0.5
+#define CHROMA_CONV_R           float2( -0.1,  -0.1)
 #define CHROMA_CONV_G           float2( 0.0,  0.0)
-#define CHROMA_CONV_B           float2(-0.4, -0.2)
+#define CHROMA_CONV_B           float2(0.1, 0.1)
 
 float3 chromaSample(float2 uv)
 {
@@ -1789,10 +1716,10 @@ float3 grain(float3 color, float2 uv)
 //                        <1  -> fast start, gentle tail (darkens quickly
 //                               away from the ellipse and then holds).
 //                      Typical useful range: 0.4 .. 4.0.
-#define VIGNETTE_START          0.1
-#define VIGNETTE_END            1.6
+#define VIGNETTE_START          0.5
+#define VIGNETTE_END            2.0
 #define VIGNETTE_INTENSITY      0.1
-#define VIGNETTE_CURVE          8
+#define VIGNETTE_CURVE          2.0
 
 #if ENABLE_HALATION_RING
 // Warm rim light painted just inside the vignette's darkening band.
@@ -1899,7 +1826,7 @@ float4 vignette(float4 color, float2 uv)
 // Typical EXPOSURE range: 1.0 .. 1.8. Past that you're in "overdrive"
 // territory and you'll see the tonemap desaturate highlights (which is
 // physically correct, but can make white text look creamy).
-#define BRIGHTNESS_EXPOSURE     1.0
+#define BRIGHTNESS_EXPOSURE     2.0
 #define BRIGHTNESS_LIFT         0.02
 
 float3 brightness(float3 color)
@@ -2226,10 +2153,6 @@ float4 main(PSInput pin) : SV_TARGET {
   color.rgb = phosphorVeil(color.rgb, uv);
   #endif
 
-  #if ENABLE_BLUR
-  color.rgb = blur(color.rgb, uv);
-  #endif
-
   #if ENABLE_GRAYSCALE
   color.rgb = grayscale(color.rgb);
   #endif
@@ -2270,15 +2193,14 @@ float4 main(PSInput pin) : SV_TARGET {
   float distPixels = glassSdfPixels(frameCoords);
   float inScreen   = glassInScreen(distPixels);
 
-  // ---- GLASS side: dome lift + low-frequency haze + inner vignette ----
-  // All three operate on the post-fx terminal `color.rgb` (which is
-  // the screen image so far). Order:
-  //   * Add additive lifts (dome, haze) FIRST so the vignette also
-  //     dims them at the rim and the seam stays clean.
+  // ---- GLASS side: low-frequency haze + inner vignette ----
+  // Both operate on the post-fx terminal `color.rgb` (which is the
+  // screen image so far). Order:
+  //   * Add additive haze FIRST so the vignette also dims it at the
+  //     rim and the seam stays clean.
   //   * Multiplicative inner-rim vignette LAST.
   float3 glassColor = color.rgb;
   #if ENABLE_GLASS
-  glassColor += glassDome(frameCoords, inScreen);
   glassColor += glassHaze(frameCoords, distPixels);
   float vigFactor = glassVignette(distPixels);
   glassColor *= vigFactor;
