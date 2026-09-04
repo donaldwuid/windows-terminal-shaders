@@ -1,0 +1,4 @@
+shaders = 1
+shader0 = test_passthrough.slang
+scale_type0 = viewport
+scale0 = 1.0

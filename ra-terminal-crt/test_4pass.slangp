@@ -1,0 +1,34 @@
+shaders = 4
+
+shader0 = shaders-ng/colortools_passthrough.slang
+alias0 = "colortools_and_ntsc_pass"
+scale_type0 = source
+scale0 = 1.0
+float_framebuffer0 = "true"
+filter_linear0 = "true"
+wrap_mode0 = "mirrored_repeat"
+mipmap_input0 = "true"
+
+shader1 = shaders-ng/shift_and_bleed.slang
+alias1 = "shift_and_bleed_pass"
+filter_linear1 = true
+scale1 = 1.0
+scale_type1 = source
+wrap_mode1 = "mirrored_repeat"
+float_framebuffer1 = true
+
+shader2 = shaders-ng/in_glow_x.slang
+alias2 = "in_glow_pass_x"
+filter_linear2 = true
+scale2 = 1.0
+scale_type2 = source
+float_framebuffer2 = true
+wrap_mode2 = "clamp_to_edge"
+
+shader3 = shaders-ng/in_glow_y.slang
+alias3 = "in_glow_pass"
+filter_linear3 = true
+scale3 = 1.0
+scale_type3 = source
+float_framebuffer3 = true
+wrap_mode3 = "clamp_to_border"

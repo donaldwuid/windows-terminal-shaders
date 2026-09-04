@@ -1,0 +1,10 @@
+shaders = 1
+
+shader0 = shaders-ng/colortools_passthrough.slang
+alias0 = "colortools_and_ntsc_pass"
+scale_type0 = source
+scale0 = 1.0
+float_framebuffer0 = "true"
+filter_linear0 = "true"
+wrap_mode0 = "mirrored_repeat"
+mipmap_input0 = "true"

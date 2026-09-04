@@ -1,0 +1,181 @@
+// ra-terminal-crt — koko-aio subset for librashader terminals (Rio etc.)
+// Based on koko-aio-slang by kokoko3k, adapted for wgpu (maxInterStageShaderVariables=16).
+// Removed: fxaa (2x upscale), ambi_temporal (LED ambilight).
+// No phosphor persistence.
+
+textures = "monitor_body_curved;monitor_body_straight;bg_under;bg_over;backdrop;sideshade"
+
+monitor_body_curved = "textures/monitor_body_curved.png"
+monitor_body_curved_linear = "true"
+monitor_body_curved_wrap_mode = "clamp_to_edge"
+monitor_body_curved_mipmap = "true"
+
+monitor_body_straight = "textures/monitor_body_straight.png"
+monitor_body_straight_linear = "true"
+monitor_body_straight_wrap_mode = "clamp_to_edge"
+monitor_body_straight_mipmap = "true"
+
+bg_under = "textures/background_under.png"
+bg_under_linear = "true"
+bg_under_wrap_mode = "mirrored_repeat"
+bg_under_mipmap = "false"
+
+bg_over = "textures/background_over.png"
+bg_over_linear = "true"
+bg_over_wrap_mode = "mirrored_repeat"
+bg_over_mipmap = "false"
+
+backdrop = "textures/backdrop.jpg"
+backdrop_linear = "true"
+backdrop_wrap_mode = "clamp_to_border"
+backdrop_mipmap = "false"
+
+sideshade = "textures/side_shade-helper.png"
+sideshade_linear = "true"
+sideshade_wrap_mode = "mirrored_repeat"
+sideshade_mipmap = "false"
+
+shaders = 15
+
+// [0] Gamma decode passthrough — replaces colortools_and_ntsc_pass (NTSC uses array varying, incompatible with wgpu)
+shader0 = shaders-ng/colortools_passthrough.slang
+alias0 = "colortools_and_ntsc_pass"
+scale_type0 = source
+scale0 = 1.0
+float_framebuffer0 = "true"
+filter_linear0 = "true"
+wrap_mode0 = "mirrored_repeat"
+
+// [1] Chroma deconvergence + gamma linearize  (was shader2 in koko, shader1 fxaa removed)
+shader1 = shaders-ng/shift_and_bleed.slang
+alias1 = "shift_and_bleed_pass"
+filter_linear1 = true
+scale1 = 1.0
+scale_type1 = source
+wrap_mode1 = "mirrored_repeat"
+float_framebuffer1 = true
+
+// [2] In-glow horizontal (bloom preprocess)
+shader2 = shaders-ng/in_glow_x.slang
+alias2 = "in_glow_pass_x"
+filter_linear2 = true
+scale2 = 1.0
+scale_type2 = source
+float_framebuffer2 = true
+wrap_mode2 = "clamp_to_edge"
+
+// [3] In-glow vertical (bloom preprocess)
+shader3 = shaders-ng/in_glow_y.slang
+alias3 = "in_glow_pass"
+filter_linear3 = true
+scale3 = 1.0
+scale_type3 = source
+float_framebuffer3 = true
+wrap_mode3 = "clamp_to_border"
+
+// [4] Halo pre-gamma
+shader4 = shaders-ng/halo_pre_gamma.slang
+alias4 = "halo_pre_gamma_pass"
+filter_linear4 = true
+scale4 = 1.0
+scale_type4 = source
+float_framebuffer4 = true
+wrap_mode4 = "clamp_to_border"
+
+// [5] Halo
+shader5 = shaders-ng/halo.slang
+alias5 = "halo_pass"
+filter_linear5 = true
+scale5 = 1.0
+scale_type5 = source
+float_framebuffer5 = true
+wrap_mode5 = "clamp_to_border"
+
+// [6] Average luminance (drives bezel corner lighting + bloom exposure)
+shader6 = shaders-ng/avglum_pass.slang
+alias6 = "avglum_pass"
+filter_linear6 = true
+scale_type6 = source
+scale6 = 0.5
+wrap_mode6 = "clamp_to_border"
+float_framebuffer6 = "true"
+
+// [7] Bezel reflection source: zoom-out + shade
+shader7 = shaders-ng/reflection_blur_pre.slang
+alias7 = "reflected_blurred_pass_pre"
+filter_linear7 = true
+scale_type7 = source
+scale7 = 1.0
+wrap_mode7 = "clamp_to_border"
+
+// [8] Bezel reflection source: blur
+shader8 = shaders-ng/reflection_blur.slang
+alias8 = "reflected_blurred_pass"
+filter_linear8 = true
+scale_type8 = source
+scale8 = 1.0
+float_framebuffer8 = true
+wrap_mode8 = "mirrored_repeat"
+
+// [9] Bloom pass 1
+shader9 = shaders-ng/bloom_pass_1.slang
+alias9 = "bloom_pass_1"
+filter_linear9 = true
+scale_type9 = source
+scale9 = 1.0
+wrap_mode9 = "mirrored_repeat"
+
+// [10] Bloom pass 2 (downsample)
+shader10 = shaders-ng/bloom_pass_2.slang
+alias10 = "bloom_pass_2"
+filter_linear10 = true
+scale_type10 = source
+scale10 = 0.5
+wrap_mode10 = "clamp_to_edge"
+
+// [11] Bloom pass 3 (upsample)
+shader11 = shaders-ng/bloom_pass_3.slang
+alias11 = "bloom_pass_3"
+filter_linear11 = true
+scale_type11 = source
+scale11 = 1.0
+wrap_mode11 = "clamp_to_edge"
+
+// [12] Bloom pass 4 (final, temporal mix)
+shader12 = shaders-ng/bloom_pass_4.slang
+alias12 = "bloom_pass_final"
+filter_linear12 = true
+scale_type12 = source
+scale12 = 1.0
+wrap_mode12 = "mirrored_repeat"
+float_framebuffer12 = "true"
+
+// [13] Helper (vignette, noise, spot)
+shader13 = shaders-ng/helper_pass.slang
+alias13 = "helper_pass"
+scale_type13 = absolute
+scale13 = 128
+float_framebuffer13 = true
+filter_linear13 = true
+wrap_mode13 = "mirrored_repeat"
+
+// [14] Final composite: scanlines, bezel, reflection, curvature
+shader14 = shaders-ng/final_pass.slang
+alias14 = "final_pass"
+filter_linear14 = true
+scale_type14 = viewport
+scale14 = 1.0
+wrap_mode14 = "clamp_to_edge"
+
+// ---- terminal-tuned parameters ----
+DO_BEZEL = "1.000000"
+DO_CURVATURE = "1.000000"
+DO_HALO = "1.000000"
+DO_BLOOM = "1.000000"
+DO_VIGNETTE = "1.000000"
+DO_PIXELGRID = "1.000000"
+DO_IN_GLOW = "1.000000"
+DO_CCORRECTION = "1.000000"
+DO_BACKDROP = "0.000000"
+DO_BG_IMAGE = "0.000000"
+DO_AMBILIGHT = "0.000000"

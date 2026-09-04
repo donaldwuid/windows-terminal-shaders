@@ -1,0 +1,23 @@
+shaders = 3
+
+shader0 = shaders-ng/colortools_passthrough.slang
+alias0 = "colortools_and_ntsc_pass"
+scale_type0 = source
+scale0 = 1.0
+float_framebuffer0 = "true"
+filter_linear0 = "true"
+wrap_mode0 = "mirrored_repeat"
+mipmap_input0 = "true"
+
+shader1 = shaders-ng/shift_and_bleed.slang
+alias1 = "shift_and_bleed_pass"
+filter_linear1 = true
+scale1 = 1.0
+scale_type1 = source
+wrap_mode1 = "mirrored_repeat"
+float_framebuffer1 = true
+
+shader2 = shaders-ng/test_alias_ref.slang
+alias2 = "test_pass"
+scale_type2 = viewport
+scale2 = 1.0
